@@ -27,16 +27,16 @@ EPEM_DIR = Path(__file__).resolve().parent
 DEFAULT_EPEM_BIN = Path(
     os.environ.get(
         "EPEM_BIN",
-        "/home/tiberriver256/.bb/thread-storage/thr_5askpwykpz/target_epem/release/epem",
+        str(EPEM_DIR / "target" / "release" / "epem"),
     )
 )
 DEFAULT_CODEX_BIN = Path(
     os.environ.get(
         "CODEX_BIN",
-        "/home/tiberriver256/.local/share/mise/installs/codex/latest/bin/codex",
+        shutil.which("codex") or "codex",
     )
 )
-DEFAULT_REPO_ROOT = Path("/home/tiberriver256/repos/codex")
+DEFAULT_REPO_ROOT = Path(os.environ.get("EPEM_REPO_ROOT", str(Path.cwd())))
 
 
 @dataclass
