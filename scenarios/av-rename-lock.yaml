@@ -1,0 +1,26 @@
+apiVersion: epem.dev/v1alpha1
+kind: EndpointScenario
+metadata:
+  name: av-rename-lock
+  description: Transient AV sharing violation injection (EACCES and EBUSY) on File.Rename and File.Unlink right after a write.
+spec:
+  seed: 47291
+  initialState: normal
+  states:
+    normal:
+      delayMultiplier: 1.0
+      rules:
+        - name: av-rename-eacces-after-write
+          events: [File.Rename]
+          onlyAfterRecentWriteSec: 5.0
+          matchTempPaths: true
+          fault:
+            errno: EACCES
+            probability: 0.55
+        - name: av-unlink-ebusy-after-write
+          events: [File.Unlink]
+          onlyAfterRecentWriteSec: 5.0
+          matchTempPaths: true
+          fault:
+            errno: EBUSY
+            probability: 0.25

@@ -1,0 +1,127 @@
+apiVersion: epem.dev/v1alpha1
+kind: EndpointScenario
+metadata:
+  name: enterprise-heavy
+  description: Heavy managed enterprise laptop combining Defender, EDR, App Control, TLS inspection, and aggressive scan-burst queuing.
+spec:
+  seed: 47291
+  initialState: normal
+  scope:
+    excludePaths:
+      - /proc/**
+      - /sys/**
+      - /dev/**
+  queues:
+    scanner:
+      workers: 3
+  latentVariables:
+    cloud:
+      initial: healthy
+      states:
+        healthy:
+          delayMultiplier: 1.0
+          tailProbability: 0.03
+          tailExtraMs: 1200.0
+          transitions:
+            - to: degraded
+              probability: 0.10
+        degraded:
+          delayMultiplier: 1.5
+          tailProbability: 0.20
+          tailExtraMs: 1800.0
+          transitions:
+            - to: unavailable
+              probability: 0.15
+            - to: healthy
+              afterEvents: 6
+              afterSec: 10.0
+        unavailable:
+          delayMultiplier: 2.0
+          tailProbability: 0.50
+          tailExtraMs: 2500.0
+          transitions:
+            - to: healthy
+              afterEvents: 4
+              afterSec: 6.0
+  states:
+    normal:
+      delayMultiplier: 1.0
+      rules:
+        - name: heavy-open-executable
+          events: [File.Open]
+          extensions: [tier:executable]
+          delay:
+            medianMs: 32.0
+            p99Ms: 180.0
+            warmMultiplier: 0.18
+            dirCorrelation: 0.55
+            queue: scanner
+            scaleByState: true
+        - name: heavy-open-data
+          events: [File.Open]
+          extensions: [tier:data]
+          delay:
+            medianMs: 11.0
+            p99Ms: 85.0
+            warmMultiplier: 0.18
+            dirCorrelation: 0.55
+            queue: scanner
+            scaleByState: true
+        - name: heavy-open-other
+          events: [File.Open]
+          extensions: [tier:other]
+          delay:
+            medianMs: 4.0
+            p99Ms: 30.0
+            warmMultiplier: 0.18
+            dirCorrelation: 0.55
+            queue: scanner
+            scaleByState: true
+        - name: heavy-stat-probe
+          events: [File.Stat, Process.PathProbe]
+          delay:
+            medianMs: 1.0
+            p99Ms: 8.0
+            scaleByState: true
+        - name: heavy-process-create
+          events: [Process.Create]
+          delay:
+            medianMs: 85.0
+            p99Ms: 520.0
+            warmMultiplier: 0.4
+            queue: scanner
+            scaleByState: true
+          cloudTail:
+            variable: cloud
+            probability: 0.03
+            extraMs: 1200.0
+            onlyCold: false
+            warmMultiplier: 0.4
+        - name: heavy-rename
+          events: [File.Rename]
+          delay:
+            medianMs: 5.5
+            p99Ms: 42.5
+            scaleByState: false
+        - name: heavy-unlink
+          events: [File.Unlink]
+          delay:
+            medianMs: 1.0
+            p99Ms: 8.0
+            scaleByState: false
+        - name: heavy-tls-inspect
+          events: [Network.Connect]
+          delay:
+            medianMs: 25.0
+            p99Ms: 140.0
+            scaleByState: false
+      transitions:
+        - to: scan_burst
+          eventCountInWindow:
+            count: 150
+            windowSec: 2.0
+    scan_burst:
+      delayMultiplier: 2.4
+      transitions:
+        - to: normal
+          afterSec: 4.0

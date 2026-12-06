@@ -1,0 +1,72 @@
+apiVersion: epem.dev/v1alpha1
+kind: EndpointScenario
+metadata:
+  name: realtime-file-inspection
+  description: Real-time antivirus file inspection with novelty caching, directory correlation, and 3-worker burst queuing.
+spec:
+  seed: 47291
+  initialState: normal
+  scope:
+    excludePaths:
+      - /proc/**
+      - /sys/**
+      - /dev/**
+  queues:
+    scanner:
+      workers: 3
+  states:
+    normal:
+      delayMultiplier: 1.0
+      rules:
+        - name: av-open-executable
+          events: [File.Open]
+          extensions: [tier:executable]
+          delay:
+            medianMs: 14.0
+            p99Ms: 65.0
+            warmMultiplier: 0.12
+            dirCorrelation: 0.45
+            queue: scanner
+            scaleByState: true
+        - name: av-open-data
+          events: [File.Open]
+          extensions: [tier:data]
+          delay:
+            medianMs: 4.5
+            p99Ms: 28.0
+            warmMultiplier: 0.12
+            dirCorrelation: 0.45
+            queue: scanner
+            scaleByState: true
+        - name: av-open-other
+          events: [File.Open]
+          extensions: [tier:other]
+          delay:
+            medianMs: 1.5
+            p99Ms: 10.0
+            warmMultiplier: 0.12
+            dirCorrelation: 0.45
+            queue: scanner
+            scaleByState: true
+        - name: av-stat-probe
+          events: [File.Stat, Process.PathProbe]
+          delay:
+            medianMs: 0.35
+            p99Ms: 2.5
+            scaleByState: true
+        - name: av-rename-unlink
+          events: [File.Rename, File.Unlink]
+          delay:
+            medianMs: 2.2
+            p99Ms: 14.0
+            scaleByState: false
+      transitions:
+        - to: scan_burst
+          eventCountInWindow:
+            count: 250
+            windowSec: 2.0
+    scan_burst:
+      delayMultiplier: 1.8
+      transitions:
+        - to: normal
+          afterSec: 4.0
