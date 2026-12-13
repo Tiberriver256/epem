@@ -70,7 +70,7 @@ jobs:
   epem-gate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install epem
         run: cargo install --git https://github.com/Tiberriver256/epem
       - name: Capture & gate startup syscalls
@@ -82,7 +82,7 @@ jobs:
             --sarif > epem.sarif
       - name: Upload SARIF
         if: always()
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@ff0a06e83cb2de871e5a09832bc6a81e7276941f # v3.28.18
         with:
           sarif_file: epem.sarif
 ```
@@ -93,7 +93,7 @@ jobs:
 | --- | --- | --- |
 | 1. Capture & Normalize | **`epem`** | Intercepts syscalls (Linux `ptrace`) or ingests `strace` / Windows Procmon CSV and normalizes to canonical JSONL (`--emit-jsonl`). |
 | 2. Syscall Waste Gate | **`epem analyze`** | Catches `stat`→`open` double-scans, duplicate opens, and redundant spawns; gates PRs on deterministic count deltas (`--baseline --fail-on-regression`) and emits SARIF 2.1.0 (`--sarif`). |
-| 3. Critical-Path & Timing Budget | **[`perfgate-rs`](https://github.com/Tiberriver256/perfgate-rs)** | Consumes normalized JSONL traces (`perfgate-rs critical-path`) and paired benchmark runs for statistical latency budgeting and critical-path flame/span analysis. |
+| 3. Critical-Path & Timing Budget | **[`perfgate-rs`](https://github.com/Tiberriver256/perfgate-rs)** | Consumes normalized JSONL traces (`perfgate critical-path`) and paired benchmark runs for statistical latency budgeting and critical-path flame/span analysis. |
 
 ## CLI Reference
 
