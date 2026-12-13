@@ -340,8 +340,9 @@ pub fn parse_strace_reader<R: BufRead>(mut reader: R) -> Result<Vec<TraceRecord>
     let mut records: Vec<TraceRecord> = Vec::new();
     // Maps tid -> (start_t_ms, syscall_name, prefix_before_unfinished)
     let mut pending_unfinished: HashMap<i32, (f64, String, String)> = HashMap::new();
-    // Lightweight fd -> path table updated on open/openat/openat2 and cleared on close
-    let mut fd_table: HashMap<i32, String> = HashMap::new();
+    // Per-TID (tid, fd) -> resolved path table + shared-process fallback updated on open*/close
+    let mut fd_table: HashMap<(i32, i32), String> = HashMap::new();
+    let mut shared_fd_table: HashMap<i32, String> = HashMap::new();
     let mut base_ts_ms: Option<f64> = None;
     let mut buf = Vec::new();
 
@@ -416,7 +417,8 @@ pub fn parse_strace_reader<R: BufRead>(mut reader: R) -> Result<Vec<TraceRecord>
 
         if syscall == "close" {
             if let Some((fd, _)) = extract_first_fd_arg(args_str) {
-                fd_table.remove(&fd);
+                fd_table.remove(&(tid, fd));
+                shared_fd_table.remove(&fd);
             }
             continue;
         }
@@ -435,21 +437,51 @@ pub fn parse_strace_reader<R: BufRead>(mut reader: R) -> Result<Vec<TraceRecord>
                     continue;
                 };
                 fd_table
-                    .get(&fd)
+                    .get(&(tid, fd))
+                    .or_else(|| shared_fd_table.get(&fd))
                     .cloned()
                     .or(annotated)
                     .unwrap_or_else(|| format!("<fd:{fd}>"))
             }
             _ => {
-                let Some(p) = extract_first_c_quoted(args_str) else {
+                let Some(mut p) = extract_first_c_quoted(args_str) else {
                     continue;
                 };
                 if p.is_empty() {
                     continue;
                 }
+                // Resolve relative paths for *at(dirfd, relpath, ...) syscalls when dirfd is a tracked numeric FD.
+                let is_at_syscall = matches!(
+                    syscall,
+                    "openat"
+                        | "openat2"
+                        | "newfstatat"
+                        | "statx"
+                        | "faccessat"
+                        | "faccessat2"
+                        | "readlinkat"
+                );
+                if is_at_syscall && !p.starts_with('/') {
+                    if let Some((dirfd, annotated)) = extract_first_fd_arg(args_str) {
+                        if let Some(dir_path) = fd_table
+                            .get(&(tid, dirfd))
+                            .or_else(|| shared_fd_table.get(&dirfd))
+                            .cloned()
+                            .or(annotated)
+                        {
+                            let base = dir_path.trim_end_matches('/');
+                            p = if base.is_empty() {
+                                format!("/{p}")
+                            } else {
+                                format!("{base}/{p}")
+                            };
+                        }
+                    }
+                }
                 if ev_name == "File.Open" {
                     if let Some(fd) = extract_strace_return_fd(after_eq) {
-                        fd_table.insert(fd, p.clone());
+                        fd_table.insert((tid, fd), p.clone());
+                        shared_fd_table.insert(fd, p.clone());
                     }
                 }
                 p

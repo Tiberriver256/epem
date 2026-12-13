@@ -310,6 +310,9 @@ pub fn analyze_records(records: &[TraceRecord], opts: &AnalyzeOptions) -> Analys
     for (exe, evs) in spawns_by_exe {
         let mut logical_spawns: Vec<Vec<(usize, &TraceRecord)>> = Vec::new();
         let mut pending_enoent_by_tid: HashMap<i32, Vec<(usize, &TraceRecord)>> = HashMap::new();
+        // On POSIX (non-Procmon), back-to-back execve() calls on the same PID/TID are in-place
+        // proxy/wrapper hops (e.g. rustup -> real toolchain cargo), not a second child spawn.
+        let mut exec_spawn_idx_by_tid: HashMap<i32, usize> = HashMap::new();
 
         for (ev_idx, ev) in evs {
             if ev.injected_errno == Some(libc::ENOENT) {
@@ -320,7 +323,17 @@ pub fn analyze_records(records: &[TraceRecord], opts: &AnalyzeOptions) -> Analys
             } else {
                 let mut grp = pending_enoent_by_tid.remove(&ev.tid).unwrap_or_default();
                 grp.push((ev_idx, ev));
-                logical_spawns.push(grp);
+                if ev.state != "procmon" && ev.tid > 0 {
+                    if let Some(&existing_idx) = exec_spawn_idx_by_tid.get(&ev.tid) {
+                        logical_spawns[existing_idx].extend(grp);
+                    } else {
+                        let new_idx = logical_spawns.len();
+                        exec_spawn_idx_by_tid.insert(ev.tid, new_idx);
+                        logical_spawns.push(grp);
+                    }
+                } else {
+                    logical_spawns.push(grp);
+                }
             }
         }
         let mut remaining: Vec<Vec<(usize, &TraceRecord)>> =
@@ -512,10 +525,12 @@ pub fn analyze_records(records: &[TraceRecord], opts: &AnalyzeOptions) -> Analys
             marker_observed_ms += records[*ev_idx].effective_ms();
             if hit_dirs.iter().any(|hd| is_strict_ancestor(pdir, hd)) {
                 overshoot_probes += 1;
-                stat_amp_indices.insert(*ev_idx);
             }
         }
         if overshoot_probes > 0 {
+            for (ev_idx, _, _, _) in &probes {
+                stat_amp_indices.insert(*ev_idx);
+            }
             total_overshoot_probes += overshoot_probes;
             ancestor_walk_overshoots.push(AncestorWalkOvershootFinding {
                 marker,

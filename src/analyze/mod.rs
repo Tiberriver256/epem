@@ -1091,4 +1091,68 @@ mod tests {
         assert!(report.stat_amplifier.ancestor_walk_overshoots.is_empty());
         assert_eq!(report.stat_amplifier.repeated_stat_groups, 0);
     }
+
+    #[test]
+    fn resolves_dirfd_relative_openat_paths_per_pid() {
+        let trace = r#"
+25222 20:54:22.462000 openat(AT_FDCWD, "/home/spark/.rustup/toolchains", O_RDONLY|O_DIRECTORY|O_CLOEXEC) = 6 <0.000020>
+25222 20:54:22.462586 openat(6, "stable-x86_64-unknown-linux-gnu", O_RDONLY|O_NOCTTY|O_CLOEXEC) = 7 <0.000015>
+25222 20:54:22.462650 close(7) = 0 <0.000005>
+25222 20:54:22.462724 openat(6, "stable-x86_64-unknown-linux-gnu", O_RDONLY|O_NOCTTY|O_CLOEXEC) = 7 <0.000012>
+25222 20:54:22.462800 close(6) = 0 <0.000005>
+"#;
+        let records = parse_strace_reader(Cursor::new(trace)).expect("parse dirfd openat trace");
+        assert_eq!(records.len(), 3);
+        assert_eq!(
+            records[1].path,
+            "/home/spark/.rustup/toolchains/stable-x86_64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            records[2].path,
+            "/home/spark/.rustup/toolchains/stable-x86_64-unknown-linux-gnu"
+        );
+        let report = analyze_records(&records, &AnalyzeOptions::default());
+        assert_eq!(report.summary.duplicate_open_groups, 1);
+        assert_eq!(
+            report.top_duplicate_opens[0].path,
+            "/home/spark/.rustup/toolchains/stable-x86_64-unknown-linux-gnu"
+        );
+    }
+
+    #[test]
+    fn collapses_same_pid_proxy_execve_hops_while_preserving_multi_pid_spawns() {
+        let trace = r#"
+25222 20:54:22.451810 execve("/usr/local/cargo/bin/cargo", ["cargo", "metadata"], 0x7fff) = 0 <0.000129>
+25222 20:54:22.462985 execve("/home/spark/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo", ["cargo", "metadata"], 0x7fff) = 0 <0.000338>
+25300 20:54:22.470000 execve("/usr/bin/git", ["git", "rev-parse"], 0x7fff) = 0 <0.000200>
+25301 20:54:22.480000 execve("/usr/bin/git", ["git", "status"], 0x7fff) = 0 <0.000250>
+"#;
+        let records = parse_strace_reader(Cursor::new(trace)).expect("parse proxy execve trace");
+        let report = analyze_records(&records, &AnalyzeOptions::default());
+        // Same-PID rustup->cargo proxy hop is 1 logical spawn (not a duplicate),
+        // while multi-PID git spawns (25300 & 25301) remain flagged as 1 redundant spawn.
+        assert_eq!(report.summary.duplicate_spawn_groups, 1);
+        assert_eq!(report.summary.redundant_spawns, 1);
+        assert_eq!(report.top_duplicate_spawns[0].executable, "git");
+        assert_eq!(report.top_duplicate_spawns[0].spawn_count, 2);
+    }
+
+    #[test]
+    fn epem008_summary_observed_ms_matches_overshoot_group_exact_sum() {
+        let trace = r#"
+25222 20:54:22.500000 stat("/home/spark/repos/epem/Cargo.toml", {st_mode=S_IFREG|0644}) = 0 <0.000008>
+25222 20:54:22.500100 stat("/home/spark/repos/Cargo.toml", 0x7fff) = -1 ENOENT (No such file or directory) <0.000006>
+25222 20:54:22.500200 stat("/home/spark/Cargo.toml", 0x7fff) = -1 ENOENT (No such file or directory) <0.000005>
+25222 20:54:22.500300 stat("/home/Cargo.toml", 0x7fff) = -1 ENOENT (No such file or directory) <0.000005>
+25222 20:54:22.500400 stat("/Cargo.toml", 0x7fff) = -1 ENOENT (No such file or directory) <0.000005>
+"#;
+        let records =
+            parse_strace_reader(Cursor::new(trace)).expect("parse overshoot rounding trace");
+        let report = analyze_records(&records, &AnalyzeOptions::default());
+        let sa = &report.stat_amplifier;
+        assert_eq!(sa.ancestor_walk_overshoots.len(), 1);
+        assert_eq!(sa.ancestor_walk_overshoots[0].overshoot_probes, 4);
+        assert_eq!(sa.ancestor_walk_overshoots[0].observed_ms, 0.03);
+        assert_eq!(sa.observed_ms, sa.ancestor_walk_overshoots[0].observed_ms);
+    }
 }
