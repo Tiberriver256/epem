@@ -272,6 +272,62 @@ pub fn to_sarif(report: &AnalysisReport, trace_source: Option<&str>) -> serde_js
         }));
     }
 
+    // EPEM008: Ancestor-walk overshoot & repeated-path stat multiplier
+    let sa = &report.stat_amplifier;
+    for ov in &sa.ancestor_walk_overshoots {
+        if ov.overshoot_probes > 0 {
+            let uri = ov
+                .hit_paths
+                .first()
+                .map(|s| s.as_str())
+                .unwrap_or(&ov.marker);
+            results.push(serde_json::json!({
+                "ruleId": "EPEM008",
+                "level": "warning",
+                "message": {
+                    "text": format!(
+                        "Ancestor-walk overshoot on marker '{}': {} overshoot probes past {} hit path(s) ({} total probes, {:.2}ms observed)",
+                        ov.marker, ov.overshoot_probes, ov.hit_paths.len(), ov.total_probes, ov.observed_ms
+                    )
+                },
+                "locations": [sarif_location(uri)],
+                "properties": {
+                    "kind": "ancestor_walk_overshoot",
+                    "marker": ov.marker,
+                    "total_probes": ov.total_probes,
+                    "hit_paths": ov.hit_paths,
+                    "overshoot_probes": ov.overshoot_probes,
+                    "observed_ms": ov.observed_ms
+                }
+            }));
+        }
+    }
+    if sa.redundant_repeated_stats >= 20 {
+        let uri = sa
+            .top_repeated_stats
+            .first()
+            .map(|f| f.path.as_str())
+            .unwrap_or(fallback_uri);
+        results.push(serde_json::json!({
+            "ruleId": "EPEM008",
+            "level": "warning",
+            "message": {
+                "text": format!(
+                    "Repeated-path stat multiplier: {} paths stat'd >=3x ({} redundant stats, {:.2}ms observed)",
+                    sa.repeated_stat_groups, sa.redundant_repeated_stats, sa.observed_ms
+                )
+            },
+            "locations": [sarif_location(uri)],
+            "properties": {
+                "kind": "repeated_stat_multiplier",
+                "repeated_stat_groups": sa.repeated_stat_groups,
+                "redundant_repeated_stats": sa.redundant_repeated_stats,
+                "observed_ms": sa.observed_ms,
+                "top_repeated_stats": sa.top_repeated_stats
+            }
+        }));
+    }
+
     serde_json::json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -322,6 +378,12 @@ pub fn to_sarif(report: &AnalysisReport, trace_source: Option<&str>) -> serde_js
                             "id": "EPEM007",
                             "name": "LockSyncHotspot",
                             "shortDescription": { "text": "File/SQLite lock contention or high-frequency lock+fsync churn" },
+                            "defaultConfiguration": { "level": "warning" }
+                        },
+                        {
+                            "id": "EPEM008",
+                            "name": "StatMultiplier",
+                            "shortDescription": { "text": "Ancestor-walk overshoot or repeated-path stat() multiplier" },
                             "defaultConfiguration": { "level": "warning" }
                         }
                     ]

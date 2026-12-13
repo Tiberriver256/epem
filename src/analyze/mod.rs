@@ -174,6 +174,32 @@ pub struct LockSyncSummary {
     pub top_paths: Vec<LockSyncPathStats>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RepeatedStatFinding {
+    pub path: String,
+    pub count: usize,
+    pub observed_ms: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AncestorWalkOvershootFinding {
+    pub marker: String,
+    pub total_probes: usize,
+    pub hit_paths: Vec<String>,
+    pub overshoot_probes: usize,
+    pub observed_ms: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StatAmplifierSummary {
+    pub repeated_stat_groups: usize,
+    pub redundant_repeated_stats: usize,
+    pub total_overshoot_probes: usize,
+    pub observed_ms: f64,
+    pub top_repeated_stats: Vec<RepeatedStatFinding>,
+    pub ancestor_walk_overshoots: Vec<AncestorWalkOvershootFinding>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BaselineDiff {
     pub baseline_double_scans: usize,
@@ -210,6 +236,8 @@ pub struct AnalysisReport {
     pub watch_storm: WatchStormSummary,
     #[serde(default)]
     pub lock_sync: LockSyncSummary,
+    #[serde(default)]
+    pub stat_amplifier: StatAmplifierSummary,
     /// Full untruncated per-path double-scan counts for exact baseline diffing beyond `top_n`.
     #[serde(default)]
     pub all_double_scan_counts: BTreeMap<String, usize>,
@@ -294,6 +322,18 @@ pub fn format_human_summary(report: &AnalysisReport, wall_ms: Option<f64>) -> St
             "  lock/sync (EPEM007): {} lock ops ({} contended) | {} sync ops ({:.2}ms)
 ",
             ls.total_lock_ops, ls.total_contended_retries, ls.total_sync_ops, ls.observed_ms
+        ));
+    }
+    if report.stat_amplifier.repeated_stat_groups > 0
+        || report.stat_amplifier.total_overshoot_probes > 0
+    {
+        let sa = &report.stat_amplifier;
+        out.push_str(&format!(
+            "  stat amplifier (EPEM008): {} repeated-stat paths ({} redundant) | {} ancestor-walk overshoot probes ({:.2}ms)\n",
+            sa.repeated_stat_groups,
+            sa.redundant_repeated_stats,
+            sa.total_overshoot_probes,
+            sa.observed_ms
         ));
     }
     if let Some(ref diff) = report.baseline_diff {
@@ -791,7 +831,7 @@ mod tests {
                 .as_array()
                 .expect("rules array")
                 .len(),
-            7
+            8
         );
 
         let results = runs[0]["results"].as_array().expect("results array");
@@ -971,5 +1011,84 @@ mod tests {
         assert_eq!(report.summary.double_scan_count, 1);
         assert!((report.summary.total_emulated_injected_ms - 1.0).abs() < 1e-6);
         assert!((report.summary.deduplicated_recoverable_ms - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn detects_epem008_ancestor_walk_overshoot_and_repeated_path_restats() {
+        let trace = r#"
+9500  15:49:08.001000 stat("/home/dev/repo/sub/.git", {st_mode=S_IFDIR|0755}) = 0 <0.000200>
+9500  15:49:08.001200 stat("/home/dev/repo/sub/.git", {st_mode=S_IFDIR|0755}) = 0 <0.000150>
+9500  15:49:08.001400 stat("/home/dev/repo/sub/.git", {st_mode=S_IFDIR|0755}) = 0 <0.000150>
+9500  15:49:08.001600 stat("/home/dev/repo/.git", 0x7fff) = -1 ENOENT (No such file or directory) <0.000100>
+9500  15:49:08.001800 stat("/home/dev/.git", 0x7fff) = -1 ENOENT (No such file or directory) <0.000100>
+9500  15:49:08.002000 stat("/home/.git", 0x7fff) = -1 ENOENT (No such file or directory) <0.000100>
+9500  15:49:08.002200 stat("/.git", 0x7fff) = -1 ENOENT (No such file or directory) <0.000100>
+"#;
+        let records = parse_strace_reader(Cursor::new(trace)).expect("parse stat amplifier trace");
+        let report = analyze_records(&records, &AnalyzeOptions::default());
+
+        // EPEM001-007 stay unaffected (no opens, no spawns, no readlinks/watches/locks)
+        assert_eq!(report.summary.double_scan_count, 0);
+        assert_eq!(report.summary.redundant_opens, 0);
+        assert_eq!(report.summary.redundant_spawns, 0);
+
+        // Repeated-path re-stat: /home/dev/repo/sub/.git stat'd 3x
+        let sa = &report.stat_amplifier;
+        assert_eq!(sa.repeated_stat_groups, 1);
+        assert_eq!(sa.redundant_repeated_stats, 2);
+        assert_eq!(sa.top_repeated_stats[0].path, "/home/dev/repo/sub/.git");
+        assert_eq!(sa.top_repeated_stats[0].count, 3);
+
+        // Ancestor-walk overshoot: .git succeeded in /home/dev/repo/sub yet 4 shallower ancestors were probed
+        assert_eq!(sa.total_overshoot_probes, 4);
+        assert_eq!(sa.ancestor_walk_overshoots.len(), 1);
+        let ov = &sa.ancestor_walk_overshoots[0];
+        assert_eq!(ov.marker, ".git");
+        assert_eq!(ov.total_probes, 7);
+        assert_eq!(ov.overshoot_probes, 4);
+        assert_eq!(ov.hit_paths, vec!["/home/dev/repo/sub/.git".to_string()]);
+        assert!((ov.observed_ms - 0.9).abs() < 1e-2);
+
+        let sarif = to_sarif(&report, Some("trace.strace"));
+        let results = sarif["runs"][0]["results"].as_array().expect("results");
+        assert!(
+            results
+                .iter()
+                .any(|r| r["ruleId"].as_str() == Some("EPEM008"))
+        );
+    }
+
+    #[test]
+    fn epem008_ignores_sibling_directories_without_nested_ancestor_chain() {
+        let records = vec![
+            mk_rec(
+                1.0,
+                10,
+                "File.Stat",
+                "other/workspace",
+                "/app/skills/s1/SKILL.md",
+                0.1,
+            ),
+            mk_rec(
+                2.0,
+                10,
+                "File.Stat",
+                "other/workspace",
+                "/app/skills/s2/SKILL.md",
+                0.1,
+            ),
+            mk_rec(
+                3.0,
+                10,
+                "File.Stat",
+                "other/workspace",
+                "/app/skills/s3/SKILL.md",
+                0.1,
+            ),
+        ];
+        let report = analyze_records(&records, &AnalyzeOptions::default());
+        assert_eq!(report.stat_amplifier.total_overshoot_probes, 0);
+        assert!(report.stat_amplifier.ancestor_walk_overshoots.is_empty());
+        assert_eq!(report.stat_amplifier.repeated_stat_groups, 0);
     }
 }

@@ -1,8 +1,8 @@
 use crate::analyze::{
     ANALYSIS_SCHEMA_VERSION, ANALYSIS_TOOL_NAME, AnalysisReport, AnalysisSummary, AnalyzeOptions,
-    BaselineDiff, CounterfactualBucket, DoubleScanFinding, DuplicateOpenFinding,
-    DuplicateSpawnFinding, LockSyncPathStats, LockSyncSummary, ReadlinkStormSummary,
-    WatchStormSummary,
+    AncestorWalkOvershootFinding, BaselineDiff, CounterfactualBucket, DoubleScanFinding,
+    DuplicateOpenFinding, DuplicateSpawnFinding, LockSyncPathStats, LockSyncSummary,
+    ReadlinkStormSummary, RepeatedStatFinding, StatAmplifierSummary, WatchStormSummary,
 };
 use crate::trace::TraceRecord;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -78,6 +78,38 @@ fn watch_root_prefix(path: &str) -> String {
     }
 }
 
+fn normalize_stat_path(path: &str) -> String {
+    let mut s = path.replace('\\', "/");
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
+
+fn split_parent_and_marker(norm_path: &str) -> Option<(String, String)> {
+    let slash = norm_path.rfind('/')?;
+    let marker = &norm_path[slash + 1..];
+    if marker.is_empty() {
+        return None;
+    }
+    let parent = if slash == 0 {
+        "/".to_string()
+    } else {
+        norm_path[..slash].to_string()
+    };
+    Some((parent, marker.to_string()))
+}
+
+fn is_strict_ancestor(shallow: &str, deep: &str) -> bool {
+    if shallow == deep || shallow.len() >= deep.len() {
+        return false;
+    }
+    if shallow == "/" {
+        return deep.starts_with('/') && deep.len() > 1;
+    }
+    deep.starts_with(shallow) && deep.as_bytes().get(shallow.len()) == Some(&b'/')
+}
+
 /// Linear-time O(N) trace analyzer for epem JSONL, Linux strace, and Windows Procmon records.
 ///
 /// Incorporates anti-false-positive and non-overlapping attribution rules:
@@ -120,6 +152,13 @@ pub fn analyze_records(records: &[TraceRecord], opts: &AnalyzeOptions) -> Analys
     // path -> (lock_ops, contended_retries, sync_ops, observed_ms)
     let mut lock_sync_by_path: HashMap<String, (usize, usize, usize, f64)> = HashMap::new();
 
+    // EPEM008: repeated-path re-stats & ancestor-walk overshoot tracking
+    // norm_path -> Vec<event_idx>
+    let mut stats_by_path: HashMap<String, Vec<usize>> = HashMap::new();
+    // marker basename -> Vec<(event_idx, parent_dir, norm_path, succeeded)>
+    let mut stat_probes_by_marker: HashMap<String, Vec<(usize, String, String, bool)>> =
+        HashMap::new();
+
     let mut double_scans: Vec<DoubleScanFinding> = Vec::new();
     let mut all_double_scan_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut waste_event_indices: HashSet<usize> = HashSet::new();
@@ -142,6 +181,18 @@ pub fn analyze_records(records: &[TraceRecord], opts: &AnalyzeOptions) -> Analys
         match rec.event.as_str() {
             "File.Stat" if !rec.path.is_empty() => {
                 last_stat_by_tid_path.insert((rec.tid, rec.path.clone()), (idx, rec));
+                if opts.include_system_paths || !is_system_noise_path(&rec.path) {
+                    let norm = normalize_stat_path(&rec.path);
+                    stats_by_path.entry(norm.clone()).or_default().push(idx);
+                    if let Some((parent, marker)) = split_parent_and_marker(&norm) {
+                        stat_probes_by_marker.entry(marker).or_default().push((
+                            idx,
+                            parent,
+                            norm,
+                            rec.injected_errno.is_none(),
+                        ));
+                    }
+                }
             }
             "File.Open" if !rec.path.is_empty() => {
                 if let Some((stat_idx, stat_rec)) =
@@ -382,6 +433,121 @@ pub fn analyze_records(records: &[TraceRecord], opts: &AnalyzeOptions) -> Analys
         top_paths: top_lock_paths,
     };
 
+    // Finalize EPEM008: StatAmplifierSummary
+    let mut stat_amp_indices: HashSet<usize> = HashSet::new();
+    let mut repeated_stat_findings: Vec<RepeatedStatFinding> = Vec::new();
+    let mut redundant_repeated_stats = 0usize;
+    for (path, indices) in stats_by_path {
+        if indices.len() < 3 {
+            continue;
+        }
+        let mut obs_ms = 0.0_f64;
+        for &ev_idx in &indices {
+            stat_amp_indices.insert(ev_idx);
+            obs_ms += records[ev_idx].effective_ms();
+        }
+        redundant_repeated_stats += indices.len() - 1;
+        repeated_stat_findings.push(RepeatedStatFinding {
+            path,
+            count: indices.len(),
+            observed_ms: round2(obs_ms),
+        });
+    }
+    let repeated_stat_groups = repeated_stat_findings.len();
+    repeated_stat_findings.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| b.observed_ms.total_cmp(&a.observed_ms))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    repeated_stat_findings.truncate(10);
+
+    let mut ancestor_walk_overshoots: Vec<AncestorWalkOvershootFinding> = Vec::new();
+    let mut total_overshoot_probes = 0usize;
+    for (marker, probes) in stat_probes_by_marker {
+        let mut unique_dirs: Vec<String> = probes
+            .iter()
+            .map(|(_, pdir, _, _)| pdir.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if unique_dirs.len() < 3 {
+            continue;
+        }
+        unique_dirs.sort_by_key(|d| d.len());
+        let mut chain_len = vec![1usize; unique_dirs.len()];
+        let mut max_chain = 1usize;
+        for i in 0..unique_dirs.len() {
+            for j in 0..i {
+                if is_strict_ancestor(&unique_dirs[j], &unique_dirs[i]) {
+                    let cand = chain_len[j] + 1;
+                    if cand > chain_len[i] {
+                        chain_len[i] = cand;
+                        if cand > max_chain {
+                            max_chain = cand;
+                        }
+                    }
+                }
+            }
+        }
+        if max_chain < 3 {
+            continue;
+        }
+
+        let mut hit_dirs: BTreeSet<String> = BTreeSet::new();
+        let mut hit_paths: BTreeSet<String> = BTreeSet::new();
+        for (_, pdir, norm, ok) in &probes {
+            if *ok {
+                hit_dirs.insert(pdir.clone());
+                hit_paths.insert(norm.clone());
+            }
+        }
+        if hit_dirs.is_empty() {
+            continue;
+        }
+
+        let mut overshoot_probes = 0usize;
+        let mut marker_observed_ms = 0.0_f64;
+        for (ev_idx, pdir, _, _) in &probes {
+            marker_observed_ms += records[*ev_idx].effective_ms();
+            if hit_dirs.iter().any(|hd| is_strict_ancestor(pdir, hd)) {
+                overshoot_probes += 1;
+                stat_amp_indices.insert(*ev_idx);
+            }
+        }
+        if overshoot_probes > 0 {
+            total_overshoot_probes += overshoot_probes;
+            ancestor_walk_overshoots.push(AncestorWalkOvershootFinding {
+                marker,
+                total_probes: probes.len(),
+                hit_paths: hit_paths.into_iter().collect(),
+                overshoot_probes,
+                observed_ms: round2(marker_observed_ms),
+            });
+        }
+    }
+    ancestor_walk_overshoots.sort_by(|a, b| {
+        b.overshoot_probes
+            .cmp(&a.overshoot_probes)
+            .then_with(|| b.total_probes.cmp(&a.total_probes))
+            .then_with(|| b.observed_ms.total_cmp(&a.observed_ms))
+            .then_with(|| a.marker.cmp(&b.marker))
+    });
+    ancestor_walk_overshoots.truncate(10);
+
+    let stat_amp_observed_ms: f64 = stat_amp_indices
+        .iter()
+        .map(|&i| records[i].effective_ms())
+        .sum();
+    let stat_amplifier = StatAmplifierSummary {
+        repeated_stat_groups,
+        redundant_repeated_stats,
+        total_overshoot_probes,
+        observed_ms: round2(stat_amp_observed_ms),
+        top_repeated_stats: repeated_stat_findings,
+        ancestor_walk_overshoots,
+    };
+
     let mut counterfactual_subsystems: Vec<CounterfactualBucket> = by_subsys
         .into_iter()
         .map(|(bucket, (calls, direct_ms, queue_ms))| {
@@ -435,6 +601,7 @@ pub fn analyze_records(records: &[TraceRecord], opts: &AnalyzeOptions) -> Analys
         readlink_storm,
         watch_storm,
         lock_sync,
+        stat_amplifier,
         all_double_scan_counts,
         all_duplicate_open_counts,
         all_duplicate_spawn_counts,
