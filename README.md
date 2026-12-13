@@ -2,7 +2,7 @@
 
 **Zero-bloat pure-Rust syscall profiler, multi-format trace analyzer, and deterministic CI regression gate for catching startup and I/O waste.**
 
-`epem` analyzes real `strace` (Linux), Process Monitor CSV (Windows), and `epem` JSONL traces to pinpoint `stat`→`open` double-scans, duplicate file opens (configs, SQLite WALs, TLS cert bundles), and redundant child-process spawns—then fails PRs deterministically on net-new syscall counts (never noisy wall-clock milliseconds) with native SARIF 2.1.0 annotations. On Linux, it also ships a live `ptrace` endpoint-interference emulator for reproducing enterprise AV/EDR scan latency and transient rename/unlink locks.
+`epem` analyzes real `strace` (Linux), Process Monitor CSV (Windows), and `epem` JSONL traces—with `dirfd` relative `openat` path resolution and same-PID proxy `execve` hop collapse—to pinpoint `stat`→`open` double-scans, duplicate file opens, redundant child-process spawns, readlink/inotify storms, FD→path SQLite lock/sync hotspots, and stat amplifiers. It fails PRs deterministically on net-new syscall counts (never noisy wall-clock milliseconds) with native SARIF 2.1.0 annotations (`EPEM001`–`EPEM008`). On Linux, it also ships a live `ptrace` endpoint-interference emulator for reproducing enterprise AV/EDR scan latency and transient rename/unlink locks.
 
 ## Install
 
@@ -11,6 +11,21 @@ cargo install --git https://github.com/Tiberriver256/epem
 ```
 
 > `epem analyze` runs cross-platform on Linux, macOS, and Windows. Live `ptrace` interception is Linux-only.
+
+## Trace Diagnostics (`EPEM001`–`EPEM008`)
+
+`epem analyze` tracks 8 deterministic syscall diagnostics (emitted in text, `--json`, and `--sarif` 2.1.0), backed by `dirfd` relative `openat` resolution and same-PID proxy `execve` hop collapse:
+
+| Rule ID | Name | What It Detects |
+| --- | --- | --- |
+| `EPEM001` | `DoubleScan` | `stat` followed immediately by `open` on the same path |
+| `EPEM002` | `DuplicateOpen` | Same file path opened redundantly multiple times (configs, SQLite WALs, TLS cert bundles) |
+| `EPEM003` | `DuplicateSpawn` | Same executable spawned redundantly across processes (with same-PID proxy `execve` hop collapse) |
+| `EPEM004` | `BaselineRegression` | Net-new deterministic syscall waste regression versus `--baseline` |
+| `EPEM005` | `ReadlinkStorm` | Excessive redundant `readlink`/canonicalization syscalls |
+| `EPEM006` | `WatchStorm` | Excessive `inotify_add_watch` directory watch registrations |
+| `EPEM007` | `LockSyncHotspot` | FD→path SQLite/file lock contention and high-frequency lock+`fsync` churn |
+| `EPEM008` | `StatMultiplier` | Stat amplifier: ancestor-walk overshoot probes and repeated-path `stat()` bursts |
 
 ## Quick Start
 
@@ -91,8 +106,8 @@ jobs:
 
 | Stage | Tool | Role |
 | --- | --- | --- |
-| 1. Capture & Normalize | **`epem`** | Intercepts syscalls (Linux `ptrace`) or ingests `strace` / Windows Procmon CSV and normalizes to canonical JSONL (`--emit-jsonl`). |
-| 2. Syscall Waste Gate | **`epem analyze`** | Catches `stat`→`open` double-scans, duplicate opens, and redundant spawns; gates PRs on deterministic count deltas (`--baseline --fail-on-regression`) and emits SARIF 2.1.0 (`--sarif`). |
+| 1. Capture & Normalize | **`epem`** | Intercepts syscalls (Linux `ptrace`) or ingests `strace` / Windows Procmon CSV (resolving `dirfd` relative `openat` paths and collapsing same-PID proxy `execve` hops) and normalizes to canonical JSONL (`--emit-jsonl`). |
+| 2. Syscall Waste Gate | **`epem analyze`** | Runs all 8 diagnostics (`EPEM001`–`EPEM008`); gates PRs on deterministic count deltas (`--baseline --fail-on-regression`) and emits SARIF 2.1.0 (`--sarif`). |
 | 3. Critical-Path & Timing Budget | **[`perfgate-rs`](https://github.com/Tiberriver256/perfgate-rs)** | Consumes normalized JSONL traces (`perfgate critical-path`) and paired benchmark runs for statistical latency budgeting and critical-path flame/span analysis. |
 
 ## CLI Reference
@@ -102,7 +117,7 @@ jobs:
 - `--emit-jsonl <path>` — Write normalized `epem` JSONL trace for downstream tools
 - `--baseline <report.json>` — Diff against a baseline `epem analyze --json` or `epem --report` JSON
 - `--fail-on-regression` — Exit `1` if net-new deterministic count regressions > 0 (ignores wall-clock ms)
-- `--sarif` — Emit SARIF 2.1.0 JSON (`EPEM001`–`EPEM004`) with relative POSIX URIs and `region.startLine`
+- `--sarif` — Emit SARIF 2.1.0 JSON (`EPEM001`–`EPEM008`) with relative POSIX URIs and `region.startLine`
 - `--json` — Emit machine-readable `AnalysisReport` JSON (`schema_version: "1.0"`)
 - `--window-ms <f64>`, `--top <N>`, `--include-system` — Tune double-scan window, ranking size, and OS path filtering
 - `--help` / `-h`, `--version` / `-V` — Print help or version (`epem <version>`) and exit `0`
@@ -130,6 +145,11 @@ Pass `--json-report` to print the full JSON report (including embedded `diagnost
 - `1` — Regression gate failed under `epem analyze --fail-on-regression`
 - `2` — CLI usage, invalid flag/argument, file I/O, or trace/baseline parse error
 
+## Verification (`v0.1.0`)
+
+- **29/29** release tests passing (`cargo test --release`)
+- **0** clippy warnings (`cargo clippy --all-targets -- -D warnings`)
+
 ## Examples & Design Docs
 
 - `examples/generic-cli/` — Profile any Linux CLI (`rg`, `git`, `epem`) with `strace` → `epem analyze --emit-jsonl --baseline --sarif`.
@@ -139,7 +159,7 @@ Pass `--json-report` to print the full JSON report (including embedded `diagnost
 
 ## Scope, Non-Goals & Maintenance Policy
 
-- **Tier 1 (Active):** `epem analyze` multi-format ingestion (`epem` JSONL, Linux `strace`, Windows Procmon CSV), `--emit-jsonl`, deterministic `--baseline` / `--fail-on-regression` gating, SARIF 2.1.0 output, and zero-bloat Rust dependency hygiene.
+- **Tier 1 (Active):** `epem analyze` multi-format ingestion (`epem` JSONL, Linux `strace`, Windows Procmon CSV), `EPEM001`–`EPEM008` diagnostics, `--emit-jsonl`, deterministic `--baseline` / `--fail-on-regression` gating, SARIF 2.1.0 output, and zero-bloat Rust dependency hygiene.
 - **Tier 2 (Stable / Best-Effort):** Linux `ptrace` live interference emulator (`scenarios/*.yaml`), optional Codex example harness, and Windows minifilter design documentation.
 - **Non-Goals:** Kernel-mode driver distribution, heuristic wall-clock AV penalty multipliers, or speculative `futex` lock-cycle guessing. All offline measurements stay strictly empirical.
 
