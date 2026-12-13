@@ -1,29 +1,14 @@
-use crate::analyze::{analyze_records, format_human_summary, AnalyzeOptions};
+use crate::analyze::{AnalyzeOptions, analyze_records, format_human_summary};
 use crate::rng::Rng;
 use crate::schema::{CompiledRule, CompiledScenario, NoveltyFilter, RuntimeFilters};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::time::Duration;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct TraceRecord {
-    pub t_ms: f64,
-    pub tid: i32,
-    pub process: String,
-    pub event: String,
-    pub subsystem: String,
-    pub path: String,
-    pub cold: bool,
-    pub state: String,
-    pub cloud_state: Option<String>,
-    pub injected_ms: f64,
-    pub queue_wait_ms: f64,
-    pub injected_errno: Option<i32>,
-    pub matched_rules: Vec<String>,
-}
+pub use crate::trace::TraceRecord;
 
 #[derive(Clone, Default, Debug, Serialize)]
 pub struct BucketStats {
@@ -54,6 +39,7 @@ struct LatentRuntime {
     transitions: u64,
 }
 
+#[derive(Debug)]
 pub struct Engine {
     scenario: CompiledScenario,
     filters: RuntimeFilters,
@@ -169,53 +155,7 @@ impl Engine {
     }
 
     pub fn classify_subsystem(event: &str, path: &str) -> String {
-        if event == "Network.Connect" {
-            return "network/connect".to_string();
-        }
-        let lower = path.to_ascii_lowercase();
-        if lower.ends_with(".sqlite")
-            || lower.ends_with(".sqlite3")
-            || lower.ends_with(".db")
-            || lower.ends_with("-wal")
-            || lower.ends_with("-shm")
-        {
-            return "db/sqlite".to_string();
-        }
-        if lower.ends_with(".pem")
-            || lower.ends_with(".crt")
-            || lower.ends_with(".cer")
-            || lower.contains("ca-certificates")
-            || lower.contains("ca-bundle")
-        {
-            return "tls/certs".to_string();
-        }
-        if path.contains("/.git") || path.ends_with("/git") || lower.ends_with(".gitconfig") {
-            return "vcs/git".to_string();
-        }
-        if lower.ends_with(".toml")
-            || lower.ends_with(".json")
-            || lower.ends_with(".yaml")
-            || lower.ends_with(".yml")
-            || lower.ends_with(".ini")
-        {
-            return "config/files".to_string();
-        }
-        if path.contains("lsb_release") || path.contains("getconf") || path.contains("/os-release") {
-            return "os-info/path-probe".to_string();
-        }
-        if path.starts_with("/usr/lib")
-            || path.starts_with("/etc/ld.so")
-            || path.starts_with("/lib")
-        {
-            return "system/loader-libs".to_string();
-        }
-        if path.starts_with("/proc") || path.starts_with("/sys") || path.starts_with("/dev") {
-            return "system/proc-dev".to_string();
-        }
-        if path.starts_with("/etc") || path.starts_with("/usr/share") {
-            return "system/etc-locale".to_string();
-        }
-        "other/workspace".to_string()
+        crate::trace::classify_subsystem(event, path)
     }
 
     pub fn ext_tier(path: &str) -> &'static str {
@@ -342,7 +282,11 @@ impl Engine {
         }
     }
 
-    fn advance_latent_variable(&mut self, var_name: &str, now_ms: f64) -> Option<(String, f64, Option<f64>, Option<f64>)> {
+    fn advance_latent_variable(
+        &mut self,
+        var_name: &str,
+        now_ms: f64,
+    ) -> Option<(String, f64, Option<f64>, Option<f64>)> {
         let spec = self.scenario.latent_variables.get(var_name)?.clone();
         let rt = self.latent.get_mut(var_name)?;
         rt.events_in_state += 1;
@@ -408,7 +352,13 @@ impl Engine {
         ((finish_at - now_ms).max(0.0), queue_wait)
     }
 
-    fn is_recently_written(&self, path: &str, secondary_path: Option<&str>, now_ms: f64, window_sec: f64) -> bool {
+    fn is_recently_written(
+        &self,
+        path: &str,
+        secondary_path: Option<&str>,
+        now_ms: f64,
+        window_sec: f64,
+    ) -> bool {
         let win_ms = window_sec * 1000.0;
         let check = |p: &str| {
             self.recent_writes_ms
@@ -443,6 +393,7 @@ impl Engine {
     }
 
     /// Evaluate one intercepted OS event at elapsed timestamp `now_ms`.
+    #[allow(clippy::too_many_arguments)]
     pub fn decide_at(
         &mut self,
         now_ms: f64,
@@ -469,10 +420,7 @@ impl Engine {
             .filters
             .path_filter
             .as_ref()
-            .map(|g| {
-                g.matches(path)
-                    || secondary_path.map(|sp| g.matches(sp)).unwrap_or(false)
-            })
+            .map(|g| g.matches(path) || secondary_path.map(|sp| g.matches(sp)).unwrap_or(false))
             .unwrap_or(true);
 
         // Track cache invalidation and recent writes regardless of active rule filters.
@@ -505,10 +453,8 @@ impl Engine {
         let mut total_queue_wait_ms = 0.0_f64;
         let mut inject_errno: Option<i32> = None;
         let mut matched_rules: Vec<String> = Vec::new();
-        let mut cloud_state_out: Option<String> = self
-            .latent
-            .get("cloud")
-            .map(|r| r.current.clone());
+        let mut cloud_state_out: Option<String> =
+            self.latent.get("cloud").map(|r| r.current.clone());
 
         if in_scope && runtime_event_allowed && runtime_path_allowed {
             let state_opt = self.scenario.states.get(&self.state_name).cloned();
@@ -535,7 +481,8 @@ impl Engine {
                         _ => {}
                     }
                     if let Some(win_sec) = rule.only_after_recent_write_sec {
-                        let recent = self.is_recently_written(path, secondary_path, now_ms, win_sec);
+                        let recent =
+                            self.is_recently_written(path, secondary_path, now_ms, win_sec);
                         let is_temp = rule.match_temp_paths
                             && (path.contains(".tmp")
                                 || path.contains(".lock")
@@ -834,13 +781,17 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{builtin_profile, EndpointScenario};
+    use crate::schema::{EndpointScenario, builtin_profile};
     use std::path::PathBuf;
 
     #[test]
     fn deterministic_prng_replay_across_runs() {
-        let sc1 = CompiledScenario::compose(&[builtin_profile("enterprise-heavy").unwrap()], Some(47291)).unwrap();
-        let sc2 = CompiledScenario::compose(&[builtin_profile("enterprise-heavy").unwrap()], Some(47291)).unwrap();
+        let sc1 =
+            CompiledScenario::compose(&[builtin_profile("enterprise-heavy").unwrap()], Some(47291))
+                .unwrap();
+        let sc2 =
+            CompiledScenario::compose(&[builtin_profile("enterprise-heavy").unwrap()], Some(47291))
+                .unwrap();
         let mut e1 = Engine::new(sc1, RuntimeFilters::default(), None);
         let mut e2 = Engine::new(sc2, RuntimeFilters::default(), None);
 
@@ -853,8 +804,8 @@ mod tests {
             (20.0, "Network.Connect", "", false),
         ];
         for (ts, ev, p, wr) in events {
-            let d1 = e1.decide_at(ts, 1, "codex", ev, p, None, wr);
-            let d2 = e2.decide_at(ts, 1, "codex", ev, p, None, wr);
+            let d1 = e1.decide_at(ts, 1, "app", ev, p, None, wr);
+            let d2 = e2.decide_at(ts, 1, "app", ev, p, None, wr);
             assert_eq!(d1.injected_ms.to_bits(), d2.injected_ms.to_bits());
             assert_eq!(d1.queue_wait_ms.to_bits(), d2.queue_wait_ms.to_bits());
             assert_eq!(d1.inject_errno, d2.inject_errno);
@@ -914,12 +865,32 @@ spec:
         assert_eq!(composed.seed, 101);
 
         let mut engine = Engine::new(composed, RuntimeFilters::default(), None);
-        let d_open = engine.decide_at(0.0, 1, "codex", "File.Open", "/home/u/.codex/config.toml", None, true);
+        let d_open = engine.decide_at(
+            0.0,
+            1,
+            "app",
+            "File.Open",
+            "/home/u/.app/config.toml",
+            None,
+            true,
+        );
         // Additive composition: 10.0 ms from layer-a + 7.5 ms from layer-b = 17.5 ms
-        assert!((d_open.injected_ms - 17.5).abs() < 1e-6, "got {}", d_open.injected_ms);
+        assert!(
+            (d_open.injected_ms - 17.5).abs() < 1e-6,
+            "got {}",
+            d_open.injected_ms
+        );
         assert_eq!(d_open.matched_rules, vec!["open-fixed", "open-extra-av"]);
 
-        let d_ren = engine.decide_at(50.0, 1, "codex", "File.Rename", "/home/u/.codex/config.toml", Some("/home/u/.codex/config.toml"), true);
+        let d_ren = engine.decide_at(
+            50.0,
+            1,
+            "app",
+            "File.Rename",
+            "/home/u/.app/config.toml",
+            Some("/home/u/.app/config.toml"),
+            true,
+        );
         assert_eq!(d_ren.inject_errno, Some(libc::EACCES));
     }
 
@@ -954,16 +925,18 @@ spec:
         - to: normal
           afterSec: 4.0
 "#;
-        let sc = CompiledScenario::compose(&[EndpointScenario::from_yaml_str(yaml).unwrap()], Some(1)).unwrap();
+        let sc =
+            CompiledScenario::compose(&[EndpointScenario::from_yaml_str(yaml).unwrap()], Some(1))
+                .unwrap();
         let mut engine = Engine::new(sc, RuntimeFilters::default(), None);
 
         // 2 workers: first 2 concurrent opens at t=0 have 0 queue wait.
-        let d1 = engine.decide_at(0.0, 1, "codex", "File.Open", "/a/1", None, false);
-        let d2 = engine.decide_at(0.0, 2, "codex", "File.Open", "/a/2", None, false);
+        let d1 = engine.decide_at(0.0, 1, "app", "File.Open", "/a/1", None, false);
+        let d2 = engine.decide_at(0.0, 2, "app", "File.Open", "/a/2", None, false);
         // 3rd concurrent open at t=0 waits 20 ms for a worker to free up.
-        let d3 = engine.decide_at(0.0, 3, "codex", "File.Open", "/a/3", None, false);
+        let d3 = engine.decide_at(0.0, 3, "app", "File.Open", "/a/3", None, false);
         // 4th open trips count > 3 into scan_burst (2x multiplier => 40 ms service) plus 20 ms queue wait.
-        let d4 = engine.decide_at(0.0, 4, "codex", "File.Open", "/a/4", None, false);
+        let d4 = engine.decide_at(0.0, 4, "app", "File.Open", "/a/4", None, false);
 
         assert_eq!(d1.queue_wait_ms, 0.0);
         assert_eq!(d2.queue_wait_ms, 0.0);
@@ -974,7 +947,7 @@ spec:
         assert_eq!(engine.state_transitions(), 1);
 
         // After 4 seconds, scan_burst transitions back to normal.
-        let d5 = engine.decide_at(4500.0, 1, "codex", "File.Open", "/a/5", None, false);
+        let d5 = engine.decide_at(4500.0, 1, "app", "File.Open", "/a/5", None, false);
         assert_eq!(d5.state, "normal");
         assert!((d5.injected_ms - 20.0).abs() < 1e-6);
     }
@@ -996,26 +969,28 @@ spec:
             fixedMs: 10.0
             warmMultiplier: 0.1
 "#;
-        let sc = CompiledScenario::compose(&[EndpointScenario::from_yaml_str(yaml).unwrap()], Some(7)).unwrap();
+        let sc =
+            CompiledScenario::compose(&[EndpointScenario::from_yaml_str(yaml).unwrap()], Some(7))
+                .unwrap();
         let mut engine = Engine::new(sc, RuntimeFilters::default(), None);
 
         let p = "/workspace/app.toml";
-        let d_cold = engine.decide_at(0.0, 1, "codex", "File.Open", p, None, false);
+        let d_cold = engine.decide_at(0.0, 1, "app", "File.Open", p, None, false);
         assert!(d_cold.cold);
         assert!((d_cold.injected_ms - 10.0).abs() < 1e-6);
         assert!(engine.is_warm(p));
 
-        let d_warm = engine.decide_at(50.0, 1, "codex", "File.Open", p, None, false);
+        let d_warm = engine.decide_at(50.0, 1, "app", "File.Open", p, None, false);
         assert!(!d_warm.cold);
         assert!((d_warm.injected_ms - 1.0).abs() < 1e-6);
 
         // Write open invalidates warm cache.
-        let d_write = engine.decide_at(100.0, 1, "codex", "File.Open", p, None, true);
+        let d_write = engine.decide_at(100.0, 1, "app", "File.Open", p, None, true);
         assert!(d_write.cold);
         assert!(!engine.is_warm(p));
 
         // Next read after write must be cold again.
-        let d_after = engine.decide_at(150.0, 1, "codex", "File.Open", p, None, false);
+        let d_after = engine.decide_at(150.0, 1, "app", "File.Open", p, None, false);
         assert!(d_after.cold);
         assert!((d_after.injected_ms - 10.0).abs() < 1e-6);
     }
@@ -1044,25 +1019,67 @@ spec:
             errno: EBUSY
             probability: 1.0
 "#;
-        let sc = CompiledScenario::compose(&[EndpointScenario::from_yaml_str(yaml).unwrap()], Some(42)).unwrap();
+        let sc =
+            CompiledScenario::compose(&[EndpointScenario::from_yaml_str(yaml).unwrap()], Some(42))
+                .unwrap();
         let mut engine = Engine::new(sc, RuntimeFilters::default(), None);
 
         // Rename of a file not recently written must not fire.
-        let d_no = engine.decide_at(100.0, 1, "codex", "File.Rename", "/tmp/never-written", Some("/tmp/dst"), true);
+        let d_no = engine.decide_at(
+            100.0,
+            1,
+            "app",
+            "File.Rename",
+            "/tmp/never-written",
+            Some("/tmp/dst"),
+            true,
+        );
         assert_eq!(d_no.inject_errno, None);
 
         // Write a temp file, then rename it within 5s -> EACCES fires.
-        engine.decide_at(200.0, 1, "codex", "File.Open", "/tmp/config.toml.new", None, true);
-        let d_yes = engine.decide_at(300.0, 1, "codex", "File.Rename", "/tmp/config.toml.new", Some("/tmp/config.toml"), true);
+        engine.decide_at(
+            200.0,
+            1,
+            "app",
+            "File.Open",
+            "/tmp/config.toml.new",
+            None,
+            true,
+        );
+        let d_yes = engine.decide_at(
+            300.0,
+            1,
+            "app",
+            "File.Rename",
+            "/tmp/config.toml.new",
+            Some("/tmp/config.toml"),
+            true,
+        );
         assert_eq!(d_yes.inject_errno, Some(libc::EACCES));
 
         // After > 5s, recent write window expires -> does not fire.
-        let d_expired = engine.decide_at(6000.0, 1, "codex", "File.Rename", "/tmp/config.toml.new", Some("/tmp/config.toml"), true);
+        let d_expired = engine.decide_at(
+            6000.0,
+            1,
+            "app",
+            "File.Rename",
+            "/tmp/config.toml.new",
+            Some("/tmp/config.toml"),
+            true,
+        );
         assert_eq!(d_expired.inject_errno, None);
 
         // Unlink after recent write -> EBUSY fires.
-        engine.decide_at(6100.0, 1, "codex", "File.Open", "/tmp/stale.lock", None, true);
-        let d_unlink = engine.decide_at(6200.0, 1, "codex", "File.Unlink", "/tmp/stale.lock", None, true);
+        engine.decide_at(6100.0, 1, "app", "File.Open", "/tmp/stale.lock", None, true);
+        let d_unlink = engine.decide_at(
+            6200.0,
+            1,
+            "app",
+            "File.Unlink",
+            "/tmp/stale.lock",
+            None,
+            true,
+        );
         assert_eq!(d_unlink.inject_errno, Some(libc::EBUSY));
     }
 
@@ -1108,22 +1125,24 @@ spec:
             probability: 0.0
             extraMs: 0.0
 "#;
-        let sc = CompiledScenario::compose(&[EndpointScenario::from_yaml_str(yaml).unwrap()], Some(99)).unwrap();
+        let sc =
+            CompiledScenario::compose(&[EndpointScenario::from_yaml_str(yaml).unwrap()], Some(99))
+                .unwrap();
         let mut engine = Engine::new(sc, RuntimeFilters::default(), None);
 
-        let d1 = engine.decide_at(0.0, 1, "codex", "Process.Create", "/bin/a", None, false);
+        let d1 = engine.decide_at(0.0, 1, "app", "Process.Create", "/bin/a", None, false);
         assert_eq!(d1.cloud_state.as_deref(), Some("healthy"));
         assert!((d1.injected_ms - 10.0).abs() < 1e-6);
 
-        let d2 = engine.decide_at(100.0, 1, "codex", "Process.Create", "/bin/b", None, false);
+        let d2 = engine.decide_at(100.0, 1, "app", "Process.Create", "/bin/b", None, false);
         assert_eq!(d2.cloud_state.as_deref(), Some("degraded"));
         assert!((d2.injected_ms - 510.0).abs() < 1e-6);
 
-        let d3 = engine.decide_at(200.0, 1, "codex", "Process.Create", "/bin/c", None, false);
+        let d3 = engine.decide_at(200.0, 1, "app", "Process.Create", "/bin/c", None, false);
         assert_eq!(d3.cloud_state.as_deref(), Some("degraded"));
         assert!((d3.injected_ms - 510.0).abs() < 1e-6);
 
-        let d4 = engine.decide_at(300.0, 1, "codex", "Process.Create", "/bin/d", None, false);
+        let d4 = engine.decide_at(300.0, 1, "app", "Process.Create", "/bin/d", None, false);
         assert_eq!(d4.cloud_state.as_deref(), Some("unavailable"));
         assert!((d4.injected_ms - 1210.0).abs() < 1e-6);
     }
@@ -1145,13 +1164,24 @@ spec:
             loaded.push(sc);
         }
         // Compose realtime-file-inspection + app-control + av-rename-lock together.
-        let composed = CompiledScenario::compose(&[loaded[0].clone(), loaded[1].clone(), loaded[3].clone()], Some(47291))
-            .expect("compose 3 scenarios");
+        let composed = CompiledScenario::compose(
+            &[loaded[0].clone(), loaded[1].clone(), loaded[3].clone()],
+            Some(47291),
+        )
+        .expect("compose 3 scenarios");
         assert_eq!(composed.names.len(), 3);
         let mut engine = Engine::new(composed, RuntimeFilters::default(), None);
-        let d_open = engine.decide_at(0.0, 1, "codex", "File.Open", "/tmp/test.toml", None, true);
+        let d_open = engine.decide_at(0.0, 1, "app", "File.Open", "/tmp/test.toml", None, true);
         assert!(d_open.injected_ms > 0.0);
-        let d_exec = engine.decide_at(10.0, 1, "codex", "Process.Create", "/usr/bin/git", None, false);
+        let d_exec = engine.decide_at(
+            10.0,
+            1,
+            "app",
+            "Process.Create",
+            "/usr/bin/git",
+            None,
+            false,
+        );
         assert!(d_exec.injected_ms > 0.0);
     }
 
@@ -1169,9 +1199,9 @@ spec:
     excludePaths:
       - /work/ignored/**
     includeProcesses:
-      - codex*
+      - app*
     excludeProcesses:
-      - codex-helper
+      - app-helper
   states:
     normal:
       rules:
@@ -1180,22 +1210,48 @@ spec:
           delay:
             fixedMs: 12.0
 "#;
-        let sc = CompiledScenario::compose(&[EndpointScenario::from_yaml_str(yaml).unwrap()], Some(1)).unwrap();
+        let sc =
+            CompiledScenario::compose(&[EndpointScenario::from_yaml_str(yaml).unwrap()], Some(1))
+                .unwrap();
         let mut engine = Engine::new(sc, RuntimeFilters::default(), None);
 
-        let d_in = engine.decide_at(0.0, 1, "codex", "File.Open", "/work/src/a.rs", None, false);
+        let d_in = engine.decide_at(0.0, 1, "app", "File.Open", "/work/src/a.rs", None, false);
         assert!((d_in.injected_ms - 12.0).abs() < 1e-6);
 
-        let d_excl_path = engine.decide_at(1.0, 1, "codex", "File.Open", "/work/ignored/b.rs", None, false);
+        let d_excl_path = engine.decide_at(
+            1.0,
+            1,
+            "app",
+            "File.Open",
+            "/work/ignored/b.rs",
+            None,
+            false,
+        );
         assert_eq!(d_excl_path.injected_ms, 0.0);
 
-        let d_other_path = engine.decide_at(2.0, 1, "codex", "File.Open", "/etc/hosts", None, false);
+        let d_other_path = engine.decide_at(2.0, 1, "app", "File.Open", "/etc/hosts", None, false);
         assert_eq!(d_other_path.injected_ms, 0.0);
 
-        let d_excl_proc = engine.decide_at(3.0, 1, "codex-helper", "File.Open", "/work/src/c.rs", None, false);
+        let d_excl_proc = engine.decide_at(
+            3.0,
+            1,
+            "app-helper",
+            "File.Open",
+            "/work/src/c.rs",
+            None,
+            false,
+        );
         assert_eq!(d_excl_proc.injected_ms, 0.0);
 
-        let d_other_proc = engine.decide_at(4.0, 1, "python3", "File.Open", "/work/src/d.rs", None, false);
+        let d_other_proc = engine.decide_at(
+            4.0,
+            1,
+            "python3",
+            "File.Open",
+            "/work/src/d.rs",
+            None,
+            false,
+        );
         assert_eq!(d_other_proc.injected_ms, 0.0);
     }
 
@@ -1217,7 +1273,9 @@ spec:
             errno: EACCES
             probability: 1.0
 "#;
-        let sc = CompiledScenario::compose(&[EndpointScenario::from_yaml_str(yaml).unwrap()], Some(1)).unwrap();
+        let sc =
+            CompiledScenario::compose(&[EndpointScenario::from_yaml_str(yaml).unwrap()], Some(1))
+                .unwrap();
         let filters = RuntimeFilters {
             event_filter: Some(HashSet::from(["File.Rename".to_string()])),
             path_filter: Some(crate::glob::GlobPattern::new("**/config.toml*")),
@@ -1225,13 +1283,49 @@ spec:
         };
         let mut engine = Engine::new(sc, filters, None);
 
-        engine.decide_at(0.0, 1, "codex", "File.Open", "/h/.config.toml.tmp1", None, true);
-        let d1 = engine.decide_at(10.0, 1, "codex", "File.Rename", "/h/.config.toml.tmp1", Some("/h/config.toml"), true);
+        engine.decide_at(
+            0.0,
+            1,
+            "app",
+            "File.Open",
+            "/h/.config.toml.tmp1",
+            None,
+            true,
+        );
+        let d1 = engine.decide_at(
+            10.0,
+            1,
+            "app",
+            "File.Rename",
+            "/h/.config.toml.tmp1",
+            Some("/h/config.toml"),
+            true,
+        );
         assert_eq!(d1.inject_errno, None, "fault_index=2 skips first match");
 
-        engine.decide_at(20.0, 1, "codex", "File.Open", "/h/.config.toml.tmp2", None, true);
-        let d2 = engine.decide_at(30.0, 1, "codex", "File.Rename", "/h/.config.toml.tmp2", Some("/h/config.toml"), true);
-        assert_eq!(d2.inject_errno, Some(libc::EACCES), "fault_index=2 fires on second match");
+        engine.decide_at(
+            20.0,
+            1,
+            "app",
+            "File.Open",
+            "/h/.config.toml.tmp2",
+            None,
+            true,
+        );
+        let d2 = engine.decide_at(
+            30.0,
+            1,
+            "app",
+            "File.Rename",
+            "/h/.config.toml.tmp2",
+            Some("/h/config.toml"),
+            true,
+        );
+        assert_eq!(
+            d2.inject_errno,
+            Some(libc::EACCES),
+            "fault_index=2 fires on second match"
+        );
     }
 
     #[test]

@@ -2,9 +2,14 @@
 name = "epem"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
 license = "MIT"
+readme = "README.md"
 description = "Deterministic enterprise endpoint interference emulator for developer testing"
 repository = "https://github.com/Tiberriver256/epem"
+keywords = ["performance", "syscall", "profiling", "ci", "sarif"]
+categories = ["development-tools::profiling", "command-line-utilities"]
+exclude = ["examples/", "DESIGN_WINDOWS.md"]
 
 [dependencies]
 libc = "0.2"

@@ -223,7 +223,16 @@ impl ErrnoSpec {
                 "EBUSY" | "ERROR_SHARING_VIOLATION" => Ok(libc::EBUSY),
                 "EAGAIN" | "EWOULDBLOCK" => Ok(libc::EAGAIN),
                 "EPERM" => Ok(libc::EPERM),
-                "ETXTBSY" => Ok(libc::ETXTBSY),
+                "ETXTBSY" => {
+                    #[cfg(unix)]
+                    {
+                        Ok(libc::ETXTBSY)
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        Ok(26)
+                    }
+                }
                 "ENOENT" => Ok(libc::ENOENT),
                 other => Err(format!("unknown errno name: {other}")),
             },
@@ -274,8 +283,7 @@ impl CompiledScope {
             if self.exclude_paths.iter().any(|g| g.matches(path)) {
                 return false;
             }
-            if !self.include_paths.is_empty()
-                && !self.include_paths.iter().any(|g| g.matches(path))
+            if !self.include_paths.is_empty() && !self.include_paths.iter().any(|g| g.matches(path))
             {
                 return false;
             }
@@ -347,8 +355,7 @@ impl EndpointScenario {
     pub fn from_yaml_file(path: &Path) -> Result<Self, String> {
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("failed to read scenario {}: {e}", path.display()))?;
-        Self::from_yaml_str(&raw)
-            .map_err(|e| format!("invalid scenario {}: {e}", path.display()))
+        Self::from_yaml_str(&raw).map_err(|e| format!("invalid scenario {}: {e}", path.display()))
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -375,9 +382,9 @@ impl EndpointScenario {
         for (sname, st) in &self.spec.states {
             for rule in &st.rules {
                 if let Some(ref f) = rule.fault {
-                    f.errno.to_errno().map_err(|e| {
-                        format!("state '{sname}' rule '{:?}': {e}", rule.name)
-                    })?;
+                    f.errno
+                        .to_errno()
+                        .map_err(|e| format!("state '{sname}' rule '{:?}': {e}", rule.name))?;
                     if !(0.0..=1.0).contains(&f.probability) {
                         return Err(format!(
                             "state '{sname}' fault probability {} out of [0, 1]",
@@ -429,12 +436,13 @@ impl CompiledScenario {
                 queues.insert(k.clone(), v.workers.max(1));
             }
             for (k, v) in &sc.spec.latent_variables {
-                let entry = latent_variables.entry(k.clone()).or_insert_with(|| {
-                    LatentVariableSpec {
-                        initial: v.initial.clone(),
-                        states: BTreeMap::new(),
-                    }
-                });
+                let entry =
+                    latent_variables
+                        .entry(k.clone())
+                        .or_insert_with(|| LatentVariableSpec {
+                            initial: v.initial.clone(),
+                            states: BTreeMap::new(),
+                        });
                 if !v.initial.is_empty() {
                     entry.initial = v.initial.clone();
                 }
@@ -513,9 +521,7 @@ impl CompiledScenario {
                 };
                 compiled_rules.push(CompiledRule {
                     id,
-                    name: r
-                        .name
-                        .unwrap_or_else(|| format!("{sname}#rule-{id}")),
+                    name: r.name.unwrap_or_else(|| format!("{sname}#rule-{id}")),
                     events: r.events.into_iter().collect(),
                     extensions: r.extensions,
                     path_globs: r.path_globs.iter().map(|g| GlobPattern::new(g)).collect(),
@@ -584,7 +590,10 @@ pub fn builtin_profile(name: &str) -> Result<EndpointScenario, String> {
             kind: KIND.to_string(),
             metadata: Metadata {
                 name: "observe".to_string(),
-                description: Some("Observe-only telemetry baseline with zero injected latency or faults.".to_string()),
+                description: Some(
+                    "Observe-only telemetry baseline with zero injected latency or faults."
+                        .to_string(),
+                ),
             },
             spec: ScenarioSpec {
                 seed: Some(47291),
@@ -599,20 +608,74 @@ pub fn builtin_profile(name: &str) -> Result<EndpointScenario, String> {
         "enterprise-normal" => Ok(build_enterprise_preset(
             "enterprise-normal",
             "Calibrated enterprise desktop profile (Defender real-time + App Control).",
-            14.0, 65.0, 4.5, 28.0, 1.5, 10.0, 0.12, 0.35, 2.5,
-            35.0, 180.0, 0.015, 450.0, 12.0, 60.0, 3, 0.45, 250, 1.8, 0.0,
+            14.0,
+            65.0,
+            4.5,
+            28.0,
+            1.5,
+            10.0,
+            0.12,
+            0.35,
+            2.5,
+            35.0,
+            180.0,
+            0.015,
+            450.0,
+            12.0,
+            60.0,
+            3,
+            0.45,
+            250,
+            1.8,
+            0.0,
         )),
         "enterprise-heavy" => Ok(build_enterprise_preset(
             "enterprise-heavy",
             "Heavy managed enterprise laptop (Defender + EDR + App Control + scan-burst queue).",
-            32.0, 180.0, 11.0, 85.0, 4.0, 30.0, 0.18, 1.0, 8.0,
-            85.0, 520.0, 0.03, 1200.0, 25.0, 140.0, 3, 0.55, 150, 2.4, 0.0,
+            32.0,
+            180.0,
+            11.0,
+            85.0,
+            4.0,
+            30.0,
+            0.18,
+            1.0,
+            8.0,
+            85.0,
+            520.0,
+            0.03,
+            1200.0,
+            25.0,
+            140.0,
+            3,
+            0.55,
+            150,
+            2.4,
+            0.0,
         )),
         "enterprise-av-lock" => Ok(build_enterprise_preset(
             "enterprise-av-lock",
             "Fault-injection preset targeting transient AV sharing violations on rename after write.",
-            5.0, 20.0, 2.0, 10.0, 0.5, 3.0, 0.10, 0.1, 0.5,
-            10.0, 40.0, 0.0, 0.0, 0.0, 0.0, 3, 0.30, 500, 1.5, 0.5,
+            5.0,
+            20.0,
+            2.0,
+            10.0,
+            0.5,
+            3.0,
+            0.10,
+            0.1,
+            0.5,
+            10.0,
+            40.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            3,
+            0.30,
+            500,
+            1.5,
+            0.5,
         )),
         other => Err(format!("unknown profile: {other}")),
     }

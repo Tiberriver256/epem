@@ -10,14 +10,14 @@ The Windows backend uses two tiers so teams can run CI tests without kernel priv
 
 | Tier | Interception mechanism | Privileges and signing | Target scope | Best use |
 | --- | --- | --- | --- | --- |
-| Tier 1 | User-mode wrappers and API hooks | Standard user, no driver signing | `codex` VFS/process traits or Detours/MinHook DLL injection | Pull-request CI, unit tests, deterministic fault shrinking |
+| Tier 1 | User-mode wrappers and API hooks | Standard user, no driver signing | Application VFS/process traits or Detours/MinHook DLL injection | Pull-request CI, unit tests, deterministic fault shrinking |
 | Tier 2 | Kernel filesystem minifilter (`epemflt.sys`) + user-mode rule service | Administrator, test-signing or EV attestation | Unmodified Windows binaries, child processes, shell tools | Dedicated lab VMs, release qualification, WPR parity validation |
 
 ## Tier 1. User-mode wrappers and fault injection
 
 Tier 1 keeps the same `epem::engine::Engine` rule evaluator and `EndpointScenario` YAML schema as Linux. Two user-mode integration paths cover both white-box and black-box testing.
 
-### Trait-level interception for `codex` tests
+### Trait-level interception for application tests
 
 Define thin storage and process boundaries in test builds so `epem::engine::Engine` runs in-process with zero external hooks.
 
@@ -34,7 +34,7 @@ Map `epem` fault names to native Win32 errors at the Windows boundary:
 
 ### Black-box Win32 API hooks for unmodified binaries
 
-When testing an unmodified release binary (`codex.exe`) on a standard developer runner, inject an `epem_hook.dll` into the target process tree at launch via `CreateProcessW` with `CREATE_SUSPENDED` and Detours or MinHook.
+When testing an unmodified release binary (`<app>.exe`, for example `codex.exe`) on a standard developer runner, inject an `epem_hook.dll` into the target process tree at launch via `CreateProcessW` with `CREATE_SUSPENDED` and Detours or MinHook.
 
 1. Hook `NtCreateFile`, `NtSetInformationFile` (filtering `FileRenameInformation`, `FileRenameInformationEx`, and `FileDispositionInformation`), `NtQueryAttributesFile`, `CreateProcessInternalW`, and `WSAConnect`.
 2. Propagate DLL injection across child processes inside the `CreateProcessInternalW` hook so spawned `git.exe`, `rg.exe`, and sandbox helpers share one scenario state.
@@ -81,19 +81,19 @@ Do not guess latency medians or tail multipliers. Capture real endpoint traces o
 
 ### Step 1. Capture Defender Performance Analyzer data
 
-Run the target `codex` workflow inside a Microsoft Defender Antivirus performance recording on a representative managed workstation:
+Run the target `<app>.exe` workflow inside a Microsoft Defender Antivirus performance recording on a representative managed workstation:
 
 ```powershell
-New-MpPerformanceRecording -RecordTo C:\temp\codex-defender.etl
-# Run the codex workflow (cold TUI start, codex exec, or app-server workload)
+New-MpPerformanceRecording -RecordTo C:\temp\app-defender.etl
+# Run the target <app>.exe workflow (e.g., cold CLI/TUI start or server init)
 # Press Enter in the recording terminal to stop
-Get-MpPerformanceReport -Path C:\temp\codex-defender.etl -TopFiles 50 -TopExtensions 20 -TopProcesses 20 -TopScans 50 -Overview
+Get-MpPerformanceReport -Path C:\temp\app-defender.etl -TopFiles 50 -TopExtensions 20 -TopProcesses 20 -TopScans 50 -Overview
 ```
 
 Extract three parameter groups from `Get-MpPerformanceReport`:
 
 1. **Extension tiers and cold-open medians.** Group `-TopExtensions` durations by executable extensions (`.exe`, `.dll`, `.ps1`, `.cmd`, `.bat`) versus data extensions (`.toml`, `.json`, `.jsonl`, `.sqlite`, `.md`). Compute the 50th and 99th percentiles for `medianMs` and `p99Ms`.
-2. **Process-level scan hotspots.** Use `-TopProcesses` and `-TopFiles` to verify that `epem` subsystem attribution matches real Defender scan time on `codex.exe`, `git.exe`, `skills/.system`, and SQLite WAL files.
+2. **Process-level scan hotspots.** Use `-TopProcesses` and `-TopFiles` to verify that `epem` subsystem attribution matches real Defender scan time on `<app>.exe`, `git.exe`, plugin/asset trees, and SQLite WAL files.
 3. **Cloud lookup tails.** Identify outliers above 300 ms in `-TopScans` on newly written or unsigned binaries, then set `cloudTail.probability` and `cloudTail.extraMs` (plus `degraded` and `unavailable` states under `latentVariables.cloud`).
 
 ### Step 2. Capture WPR minifilter and process traces
@@ -102,11 +102,11 @@ Capture an Event Tracing for Windows (ETW) trace with Windows Performance Record
 
 ```powershell
 wpr -start FileIO -start Minifilter -start GeneralProfile -filemode
-# Run the codex workflow once cold and once warm
-wpr -stop C:\temp\codex-wpr.etl
+# Run the target <app>.exe workflow once cold and once warm
+wpr -stop C:\temp\app-wpr.etl
 ```
 
-Analyze `C:\temp\codex-wpr.etl` in Windows Performance Analyzer (WPA) or export tables with `wpaexporter`:
+Analyze `C:\temp\app-wpr.etl` in Windows Performance Analyzer (WPA) or export tables with `wpaexporter`:
 
 1. **Minifilter pre/post latency.** Open the **MiniFilter Delay** table grouped by `Filter Name` (`WdFilter.sys`, third-party EDR drivers) and `Major Function` (`IRP_MJ_CREATE`, `IRP_MJ_SET_INFORMATION`, `IRP_MJ_QUERY_INFORMATION`). Fit lognormal `medianMs` and `p99Ms` per major function.
 2. **Warm cache ratio.** Compare the median `IRP_MJ_CREATE` filter delay on the first cold run against the second warm run for the same paths to set `warmMultiplier`.
@@ -115,7 +115,7 @@ Analyze `C:\temp\codex-wpr.etl` in Windows Performance Analyzer (WPA) or export 
 
 ### Step 3. Validate parity against the target trace
 
-Replay the calibrated YAML scenario under `epem --trace` against the same `codex` workload and verify three parity checks before locking the scenario into CI:
+Replay the calibrated YAML scenario under `epem --trace` against the same `<app>.exe` workload and verify three parity checks before locking the scenario into CI:
 
 1. Total `File.Open`, `File.Stat`, and `Process.Create` event counts match within 15 percent.
 2. End-to-end startup wall time falls within the 25th to 75th percentile band of the measured Windows runs.

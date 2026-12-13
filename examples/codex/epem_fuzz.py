@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hegel-style property, seed-search, and shrinking driver for epem against live codex."""
+"""Optional Codex-specific example: property-based seed-search and shrinking driver for epem."""
 
 import argparse
 import asyncio
@@ -23,7 +23,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-EPEM_DIR = Path(__file__).resolve().parent
+EPEM_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_EPEM_BIN = Path(
     os.environ.get(
         "EPEM_BIN",
@@ -908,7 +908,7 @@ async def async_main(args) -> int:
 
 def main():
     p = argparse.ArgumentParser(
-        description="Hegel-style seed search and shrinking fuzz driver for epem."
+        description="property-based seed search and shrinking fuzz driver for epem."
     )
     p.add_argument("--epem", default=str(DEFAULT_EPEM_BIN))
     p.add_argument("--codex", default=str(DEFAULT_CODEX_BIN))
