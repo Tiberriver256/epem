@@ -40,6 +40,20 @@ pub struct ScenarioSpec {
     pub latent_variables: BTreeMap<String, LatentVariableSpec>,
     #[serde(default)]
     pub states: BTreeMap<String, StateSpec>,
+    #[serde(default)]
+    pub subsystems: Vec<SubsystemRuleSpec>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubsystemRuleSpec {
+    pub name: String,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default)]
+    pub path_contains: Vec<String>,
+    #[serde(default)]
+    pub path_globs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -296,6 +310,14 @@ pub struct CompiledState {
 }
 
 #[derive(Clone, Debug)]
+pub struct CompiledSubsystemRule {
+    pub name: String,
+    pub events: HashSet<String>,
+    pub path_contains: Vec<String>,
+    pub path_globs: Vec<GlobPattern>,
+}
+
+#[derive(Clone, Debug)]
 pub struct CompiledScenario {
     pub names: Vec<String>,
     pub seed: u64,
@@ -304,6 +326,7 @@ pub struct CompiledScenario {
     pub queues: BTreeMap<String, usize>,
     pub latent_variables: BTreeMap<String, LatentVariableSpec>,
     pub states: BTreeMap<String, CompiledState>,
+    pub subsystems: Vec<CompiledSubsystemRule>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -386,6 +409,7 @@ impl CompiledScenario {
         let mut queues: BTreeMap<String, usize> = BTreeMap::new();
         let mut latent_variables: BTreeMap<String, LatentVariableSpec> = BTreeMap::new();
         let mut merged_states: BTreeMap<String, StateSpec> = BTreeMap::new();
+        let mut merged_subsystems: Vec<CompiledSubsystemRule> = Vec::new();
 
         for sc in scenarios {
             sc.validate()?;
@@ -432,6 +456,16 @@ impl CompiledScenario {
                 entry
                     .transitions
                     .extend(state_spec.transitions.iter().cloned());
+            }
+            for sub in &sc.spec.subsystems {
+                if !sub.name.trim().is_empty() {
+                    merged_subsystems.push(CompiledSubsystemRule {
+                        name: sub.name.clone(),
+                        events: sub.events.iter().cloned().collect(),
+                        path_contains: sub.path_contains.clone(),
+                        path_globs: sub.path_globs.iter().map(|g| GlobPattern::new(g)).collect(),
+                    });
+                }
             }
         }
 
@@ -529,6 +563,7 @@ impl CompiledScenario {
             queues,
             latent_variables,
             states,
+            subsystems: merged_subsystems,
         })
     }
 }
@@ -558,6 +593,7 @@ pub fn builtin_profile(name: &str) -> Result<EndpointScenario, String> {
                 queues: BTreeMap::from([("scanner".to_string(), QueueSpec { workers: 4 })]),
                 latent_variables: BTreeMap::new(),
                 states: BTreeMap::from([("normal".to_string(), StateSpec::default())]),
+                subsystems: Vec::new(),
             },
         }),
         "enterprise-normal" => Ok(build_enterprise_preset(
@@ -817,6 +853,7 @@ fn build_enterprise_preset(
             scope: ScopeSpec::default(),
             queues: BTreeMap::from([("scanner".to_string(), QueueSpec { workers })]),
             latent_variables,
+            subsystems: Vec::new(),
             states: BTreeMap::from([
                 (
                     "normal".to_string(),

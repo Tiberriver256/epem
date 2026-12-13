@@ -1,0 +1,28 @@
+apiVersion: epem.dev/v1alpha1
+kind: EndpointScenario
+metadata:
+  name: codex-subsystems
+  description: Optional subsystem classification rules for OpenAI Codex CLI & App-Server traces
+spec:
+  subsystems:
+    - name: codex/arg0
+      pathContains: ["arg0"]
+    - name: codex/app-server-daemon
+      pathContains: ["app-server-daemon", "app-server-control", "packages/app-server", "packages/standalone"]
+    - name: codex/auth
+      pathContains: ["auth.json", ".codex/auth", "keyring"]
+    - name: codex/plugins-git
+      pathContains: ["plugins-clone", "marketplace", "/.git"]
+      pathGlobs: ["**/git"]
+    - name: codex/sqlite-state
+      pathContains: [".sqlite"]
+    - name: codex/config-rules
+      pathContains: ["config.toml", "requirements.toml", ".rules"]
+    - name: codex/skills
+      pathContains: ["skills", "SKILL.md"]
+    - name: codex/rollout-history
+      pathContains: ["sessions", "rollout-", "history.jsonl", "session_index"]
+    - name: codex/tui-terminfo
+      pathContains: ["terminfo", "themes", "fonts"]
+    - name: codex/sandbox-probe
+      pathContains: ["bwrap", "sandbox", "/bin/true"]

@@ -1,13 +1,14 @@
+use crate::analyze::{analyze_records, format_human_summary, AnalyzeOptions};
 use crate::rng::Rng;
 use crate::schema::{CompiledRule, CompiledScenario, NoveltyFilter, RuntimeFilters};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::time::Duration;
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TraceRecord {
     pub t_ms: f64,
     pub tid: i32,
@@ -75,6 +76,7 @@ pub struct Engine {
     by_path: HashMap<String, BucketStats>,
     by_rule: BTreeMap<String, BucketStats>,
     trace_writer: Option<BufWriter<File>>,
+    records: Vec<TraceRecord>,
 }
 
 impl Engine {
@@ -126,6 +128,7 @@ impl Engine {
             by_path: HashMap::new(),
             by_rule: BTreeMap::new(),
             trace_writer,
+            records: Vec::new(),
         }
     }
 
@@ -145,57 +148,60 @@ impl Engine {
         self.warm_paths.contains(path)
     }
 
+    pub fn classify_subsystem_with_rules(&self, event: &str, path: &str) -> String {
+        for rule in &self.scenario.subsystems {
+            if !rule.events.is_empty() && !rule.events.contains(event) {
+                continue;
+            }
+            let has_contains = !rule.path_contains.is_empty();
+            let has_globs = !rule.path_globs.is_empty();
+            let matched = if !has_contains && !has_globs {
+                true
+            } else {
+                rule.path_contains.iter().any(|s| path.contains(s.as_str()))
+                    || rule.path_globs.iter().any(|g| g.matches(path))
+            };
+            if matched {
+                return rule.name.clone();
+            }
+        }
+        Self::classify_subsystem(event, path)
+    }
+
     pub fn classify_subsystem(event: &str, path: &str) -> String {
         if event == "Network.Connect" {
             return "network/connect".to_string();
         }
-        if path.contains("arg0") {
-            return "codex/arg0".to_string();
-        }
-        if path.contains("app-server-daemon")
-            || path.contains("app-server-control")
-            || path.contains("packages/app-server")
-            || path.contains("packages/standalone")
+        let lower = path.to_ascii_lowercase();
+        if lower.ends_with(".sqlite")
+            || lower.ends_with(".sqlite3")
+            || lower.ends_with(".db")
+            || lower.ends_with("-wal")
+            || lower.ends_with("-shm")
         {
-            return "codex/app-server-daemon".to_string();
+            return "db/sqlite".to_string();
         }
-        if path.contains("auth.json") || path.contains(".codex/auth") || path.contains("keyring") {
-            return "codex/auth".to_string();
-        }
-        if path.contains("plugins-clone")
-            || path.contains("marketplace")
-            || path.contains("/.git")
-            || path.ends_with("/git")
+        if lower.ends_with(".pem")
+            || lower.ends_with(".crt")
+            || lower.ends_with(".cer")
+            || lower.contains("ca-certificates")
+            || lower.contains("ca-bundle")
         {
-            return "codex/plugins-git".to_string();
+            return "tls/certs".to_string();
         }
-        if path.contains(".sqlite") {
-            return "codex/sqlite-state".to_string();
+        if path.contains("/.git") || path.ends_with("/git") || lower.ends_with(".gitconfig") {
+            return "vcs/git".to_string();
         }
-        if path.contains("config.toml")
-            || path.contains("requirements.toml")
-            || path.contains(".rules")
+        if lower.ends_with(".toml")
+            || lower.ends_with(".json")
+            || lower.ends_with(".yaml")
+            || lower.ends_with(".yml")
+            || lower.ends_with(".ini")
         {
-            return "codex/config-rules".to_string();
-        }
-        if path.contains("skills") || path.contains("SKILL.md") {
-            return "codex/skills".to_string();
-        }
-        if path.contains("sessions")
-            || path.contains("rollout-")
-            || path.contains("history.jsonl")
-            || path.contains("session_index")
-        {
-            return "codex/rollout-history".to_string();
-        }
-        if path.contains("terminfo") || path.contains("themes") || path.contains("fonts") {
-            return "codex/tui-terminfo".to_string();
+            return "config/files".to_string();
         }
         if path.contains("lsb_release") || path.contains("getconf") || path.contains("/os-release") {
             return "os-info/path-probe".to_string();
-        }
-        if path.contains("bwrap") || path.contains("sandbox") || path == "/bin/true" {
-            return "codex/sandbox-probe".to_string();
         }
         if path.starts_with("/usr/lib")
             || path.starts_with("/etc/ld.so")
@@ -223,7 +229,6 @@ impl Engine {
             || lower.ends_with(".ps1")
             || lower.ends_with(".sh")
             || lower.contains("/bin/")
-            || lower.contains("arg0")
         {
             "tier:executable"
         } else if lower.ends_with(".toml")
@@ -237,6 +242,9 @@ impl Engine {
             || lower.ends_with(".sqlite-shm")
             || lower.ends_with(".rules")
             || lower.ends_with(".md")
+            || lower.ends_with(".pem")
+            || lower.ends_with(".crt")
+            || lower.ends_with(".cer")
         {
             "tier:data"
         } else {
@@ -680,7 +688,7 @@ impl Engine {
         }
 
         let report_path = secondary_path.unwrap_or(path);
-        let subsys = Self::classify_subsystem(event, report_path);
+        let subsys = self.classify_subsystem_with_rules(event, report_path);
         let update = |b: &mut BucketStats| {
             b.calls += 1;
             if cold {
@@ -698,25 +706,26 @@ impl Engine {
             update(self.by_path.entry(report_path.to_string()).or_default());
         }
 
+        let rec = TraceRecord {
+            t_ms: now_ms,
+            tid,
+            process: proc_name.to_string(),
+            event: event.to_string(),
+            subsystem: subsys,
+            path: report_path.to_string(),
+            cold,
+            state: self.state_name.clone(),
+            cloud_state: cloud_state_out.clone(),
+            injected_ms: total_delay_ms,
+            queue_wait_ms: total_queue_wait_ms,
+            injected_errno: inject_errno,
+            matched_rules: matched_rules.clone(),
+        };
         if let Some(ref mut w) = self.trace_writer {
-            let rec = TraceRecord {
-                t_ms: now_ms,
-                tid,
-                process: proc_name.to_string(),
-                event: event.to_string(),
-                subsystem: subsys,
-                path: report_path.to_string(),
-                cold,
-                state: self.state_name.clone(),
-                cloud_state: cloud_state_out.clone(),
-                injected_ms: total_delay_ms,
-                queue_wait_ms: total_queue_wait_ms,
-                injected_errno: inject_errno,
-                matched_rules: matched_rules.clone(),
-            };
             let _ = serde_json::to_writer(&mut *w, &rec);
             let _ = w.write_all(b"\n");
         }
+        self.records.push(rec);
 
         Decision {
             delay: Duration::from_secs_f64((total_delay_ms / 1000.0).max(0.0)),
@@ -794,16 +803,30 @@ impl Engine {
                 "injected_ms": (v.injected_ms * 100.0).round() / 100.0,
                 "injected_errors": v.injected_errors,
             })).collect::<Vec<_>>(),
+            "diagnostics": analyze_records(&self.records, &AnalyzeOptions::default()),
         })
     }
 
     pub fn write_report(&mut self, report_path: Option<&str>, wall_ms: f64) {
+        self.write_report_with_options(report_path, wall_ms, false);
+    }
+
+    pub fn write_report_with_options(
+        &mut self,
+        report_path: Option<&str>,
+        wall_ms: f64,
+        json_to_stderr: bool,
+    ) {
         let summary = self.build_report(wall_ms);
         if let Some(p) = report_path {
             std::fs::write(p, serde_json::to_string_pretty(&summary).unwrap())
                 .expect("failed to write report");
-        } else {
+        }
+        if json_to_stderr {
             eprintln!("{}", serde_json::to_string_pretty(&summary).unwrap());
+        } else {
+            let diag = analyze_records(&self.records, &AnalyzeOptions::default());
+            eprint!("{}", format_human_summary(&diag, Some(wall_ms)));
         }
     }
 }
@@ -1209,5 +1232,37 @@ spec:
         engine.decide_at(20.0, 1, "codex", "File.Open", "/h/.config.toml.tmp2", None, true);
         let d2 = engine.decide_at(30.0, 1, "codex", "File.Rename", "/h/.config.toml.tmp2", Some("/h/config.toml"), true);
         assert_eq!(d2.inject_errno, Some(libc::EACCES), "fault_index=2 fires on second match");
+    }
+
+    #[test]
+    fn yaml_subsystem_rules_override_generic_classifier() {
+        let yaml = r#"
+apiVersion: epem.dev/v1alpha1
+kind: EndpointScenario
+metadata:
+  name: custom-subsystems
+spec:
+  subsystems:
+    - name: myapp/plugins
+      pathContains: ["my-plugins"]
+  states:
+    normal:
+      rules: []
+"#;
+        let sc = EndpointScenario::from_yaml_str(yaml).expect("parse yaml");
+        let compiled = CompiledScenario::compose(&[sc], Some(42)).expect("compose");
+        let eng = Engine::new(compiled, RuntimeFilters::default(), None);
+        assert_eq!(
+            eng.classify_subsystem_with_rules("File.Open", "/work/my-plugins/foo.toml"),
+            "myapp/plugins"
+        );
+        assert_eq!(
+            eng.classify_subsystem_with_rules("File.Open", "/work/state.sqlite"),
+            "db/sqlite"
+        );
+        assert_eq!(
+            eng.classify_subsystem_with_rules("File.Open", "/etc/ssl/ca-bundle.pem"),
+            "tls/certs"
+        );
     }
 }

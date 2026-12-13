@@ -1,3 +1,4 @@
+use epem::analyze::{analyze_records, format_human_summary, load_trace_jsonl, AnalyzeOptions};
 use epem::engine::Engine;
 use epem::glob::GlobPattern;
 use epem::schema::{builtin_profile, CompiledScenario, EndpointScenario, RuntimeFilters};
@@ -133,15 +134,87 @@ impl PartialOrd for PendingResume {
 
 fn print_usage() {
     eprintln!(
-        "Usage: epem [--profile <name>] [--scenario <file.yaml> ...] [--seed <u64>] \
+        "Usage:\n           epem [--profile <name>] [--scenario <file.yaml> ...] [--seed <u64>] \
          [--event-filter <csv>] [--path-filter <glob>] [--fault-index <N>] \
-         [--report <path>] [--trace <path>] -- <cmd> [args...]"
+         [--report <path>] [--trace <path>] [--json-report] -- <cmd> [args...]\n           epem analyze <trace.jsonl> [--window-ms <f64>] [--include-system] [--top <N>] [--json]"
     );
+}
+
+fn run_analyze_cli(args: &[String]) -> ! {
+    let mut trace_path: Option<String> = None;
+    let mut opts = AnalyzeOptions::default();
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                print_usage();
+                process::exit(0);
+            }
+            "--window-ms" => {
+                i += 1;
+                opts.double_scan_window_ms = args
+                    .get(i)
+                    .expect("--window-ms requires a number")
+                    .parse()
+                    .expect("valid f64 for --window-ms");
+            }
+            "--top" => {
+                i += 1;
+                opts.top_n = args
+                    .get(i)
+                    .expect("--top requires an integer")
+                    .parse()
+                    .expect("valid usize for --top");
+            }
+            "--include-system" => {
+                opts.include_system_paths = true;
+            }
+            "--json" => {
+                as_json = true;
+            }
+            val if !val.starts_with('-') && trace_path.is_none() => {
+                trace_path = Some(val.to_string());
+            }
+            other => {
+                eprintln!("Unknown analyze argument: {other}");
+                print_usage();
+                process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    let path = match trace_path {
+        Some(p) => p,
+        None => {
+            eprintln!("error: epem analyze requires a <trace.jsonl> path");
+            print_usage();
+            process::exit(2);
+        }
+    };
+
+    let records = load_trace_jsonl(Path::new(&path)).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        process::exit(1);
+    });
+    let report = analyze_records(&records, &opts);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    } else {
+        print!("{}", format_human_summary(&report, None));
+    }
+    process::exit(0);
 }
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("analyze") {
+        run_analyze_cli(&args[2..]);
+    }
     let mut profile_name: Option<String> = None;
+    let mut json_report = false;
     let mut scenario_paths: Vec<String> = Vec::new();
     let mut seed_override: Option<u64> = None;
     let mut report_path: Option<String> = None;
@@ -204,6 +277,9 @@ fn main() {
             "--trace" => {
                 i += 1;
                 trace_path = Some(args.get(i).expect("--trace requires a path").clone());
+            }
+            "--json-report" => {
+                json_report = true;
             }
             "--" => {
                 cmd_idx = Some(i + 1);
@@ -521,6 +597,6 @@ fn main() {
     }
 
     let wall_ms = start_wall.elapsed().as_secs_f64() * 1000.0;
-    engine.write_report(report_path.as_deref(), wall_ms);
+    engine.write_report_with_options(report_path.as_deref(), wall_ms, json_report);
     process::exit(root_exit_code);
 }

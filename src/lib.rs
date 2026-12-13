@@ -1,3 +1,4 @@
+pub mod analyze;
 pub mod engine;
 pub mod glob;
 pub mod rng;
