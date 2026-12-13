@@ -138,6 +138,42 @@ pub struct AnalysisSummary {
     pub deduplicated_recoverable_ms: f64,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ReadlinkStormSummary {
+    pub total_calls: usize,
+    pub unique_paths: usize,
+    pub einval_count: usize,
+    pub redundant_calls: usize,
+    pub observed_ms: f64,
+    pub top_repeated_paths: Vec<(String, usize)>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct WatchStormSummary {
+    pub total_watches: usize,
+    pub unique_dirs: usize,
+    pub observed_ms: f64,
+    pub top_watch_roots: Vec<(String, usize)>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LockSyncPathStats {
+    pub path: String,
+    pub lock_ops: usize,
+    pub contended_retries: usize,
+    pub sync_ops: usize,
+    pub observed_ms: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LockSyncSummary {
+    pub total_lock_ops: usize,
+    pub total_contended_retries: usize,
+    pub total_sync_ops: usize,
+    pub observed_ms: f64,
+    pub top_paths: Vec<LockSyncPathStats>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BaselineDiff {
     pub baseline_double_scans: usize,
@@ -168,6 +204,12 @@ pub struct AnalysisReport {
     pub top_duplicate_opens: Vec<DuplicateOpenFinding>,
     pub top_duplicate_spawns: Vec<DuplicateSpawnFinding>,
     pub counterfactual_subsystems: Vec<CounterfactualBucket>,
+    #[serde(default)]
+    pub readlink_storm: ReadlinkStormSummary,
+    #[serde(default)]
+    pub watch_storm: WatchStormSummary,
+    #[serde(default)]
+    pub lock_sync: LockSyncSummary,
     /// Full untruncated per-path double-scan counts for exact baseline diffing beyond `top_n`.
     #[serde(default)]
     pub all_double_scan_counts: BTreeMap<String, usize>,
@@ -230,6 +272,30 @@ pub fn format_human_summary(report: &AnalysisReport, wall_ms: Option<f64>) -> St
             top_spawn.emulated_wasted_ms
         ));
     }
+    if report.readlink_storm.total_calls > 0 {
+        let rl = &report.readlink_storm;
+        out.push_str(&format!(
+            "  readlink storm (EPEM005): {} calls ({} unique, {} redundant, {} EINVAL, {:.2}ms)
+",
+            rl.total_calls, rl.unique_paths, rl.redundant_calls, rl.einval_count, rl.observed_ms
+        ));
+    }
+    if report.watch_storm.total_watches > 0 {
+        let ws = &report.watch_storm;
+        out.push_str(&format!(
+            "  watch storm (EPEM006): {} inotify watches ({} unique dirs, {:.2}ms)
+",
+            ws.total_watches, ws.unique_dirs, ws.observed_ms
+        ));
+    }
+    if report.lock_sync.total_lock_ops > 0 || report.lock_sync.total_sync_ops > 0 {
+        let ls = &report.lock_sync;
+        out.push_str(&format!(
+            "  lock/sync (EPEM007): {} lock ops ({} contended) | {} sync ops ({:.2}ms)
+",
+            ls.total_lock_ops, ls.total_contended_retries, ls.total_sync_ops, ls.observed_ms
+        ));
+    }
     if let Some(ref diff) = report.baseline_diff {
         let status = if diff.has_regression {
             "REGRESSION"
@@ -289,6 +355,7 @@ mod tests {
             state: "normal".to_string(),
             cloud_state: None,
             injected_ms,
+            duration_us: None,
             queue_wait_ms: 0.0,
             injected_errno: None,
             matched_rules: vec![],
@@ -724,7 +791,7 @@ mod tests {
                 .as_array()
                 .expect("rules array")
                 .len(),
-            4
+            7
         );
 
         let results = runs[0]["results"].as_array().expect("results array");
@@ -771,5 +838,138 @@ mod tests {
             report.summary.double_scan_count, 0,
             "1.0s separation exceeds 50ms double-scan window"
         );
+    }
+
+    #[test]
+    fn detects_epem005_readlink_storm_and_einval_without_affecting_epem001_004() {
+        let mut trace = String::new();
+        for i in 0..60 {
+            let us = 1000 + i * 10;
+            trace.push_str(&format!(
+                "9200  15:49:08.{us:06} readlink(\"/app/skills/skill_a\", 0x7fff, 4096) = -1 EINVAL (Invalid argument) <0.000050>\n"
+            ));
+        }
+        trace.push_str(
+            "9200  15:49:08.002000 readlinkat(AT_FDCWD, \"/app/skills/link_b\", \"/app/target\", 4096) = 11 <0.000100>\n",
+        );
+
+        let records = parse_strace_reader(Cursor::new(trace)).expect("parse readlink strace");
+        assert_eq!(records.len(), 61);
+        assert_eq!(records[0].event, "File.Readlink");
+        assert_eq!(records[0].injected_errno, Some(libc::EINVAL));
+        assert_eq!(records[60].injected_errno, None);
+
+        let report = analyze_records(&records, &AnalyzeOptions::default());
+        // EPEM001-004 must remain zero
+        assert_eq!(report.summary.double_scan_count, 0);
+        assert_eq!(report.summary.redundant_opens, 0);
+        assert_eq!(report.summary.redundant_spawns, 0);
+        // EPEM005 stats
+        assert_eq!(report.readlink_storm.total_calls, 61);
+        assert_eq!(report.readlink_storm.unique_paths, 2);
+        assert_eq!(report.readlink_storm.einval_count, 60);
+        assert_eq!(report.readlink_storm.redundant_calls, 59);
+        assert_eq!(
+            report.readlink_storm.top_repeated_paths[0],
+            ("/app/skills/skill_a".to_string(), 60)
+        );
+        assert!((report.readlink_storm.observed_ms - 3.1).abs() < 1e-2);
+
+        let sarif = to_sarif(&report, Some("trace.strace"));
+        let results = sarif["runs"][0]["results"].as_array().expect("results");
+        assert!(
+            results
+                .iter()
+                .any(|r| r["ruleId"].as_str() == Some("EPEM005"))
+        );
+    }
+
+    #[test]
+    fn detects_epem006_inotify_watch_storm_without_affecting_epem001_004() {
+        let mut trace = String::new();
+        for i in 0..55 {
+            let us = 1000 + i * 10;
+            trace.push_str(&format!(
+                "9300  15:49:08.{us:06} inotify_add_watch(7, \"/app/skills/dir_{i:03}\", IN_MODIFY|IN_CREATE) = {wd} <0.000040>\n",
+                wd = i + 1
+            ));
+        }
+
+        let records = parse_strace_reader(Cursor::new(trace)).expect("parse inotify strace");
+        assert_eq!(records.len(), 55);
+        assert_eq!(records[0].event, "Watch.Add");
+
+        let report = analyze_records(&records, &AnalyzeOptions::default());
+        assert_eq!(report.summary.double_scan_count, 0);
+        assert_eq!(report.summary.redundant_opens, 0);
+        assert_eq!(report.watch_storm.total_watches, 55);
+        assert_eq!(report.watch_storm.unique_dirs, 55);
+        assert_eq!(
+            report.watch_storm.top_watch_roots[0],
+            ("/app/skills".to_string(), 55)
+        );
+        assert!((report.watch_storm.observed_ms - 2.2).abs() < 1e-2);
+
+        let sarif = to_sarif(&report, Some("trace.strace"));
+        let results = sarif["runs"][0]["results"].as_array().expect("results");
+        assert!(
+            results
+                .iter()
+                .any(|r| r["ruleId"].as_str() == Some("EPEM006"))
+        );
+    }
+
+    #[test]
+    fn detects_epem007_fd_to_path_sqlite_lock_contention_and_fsync() {
+        let trace = r#"
+9400  15:49:08.001000 openat(AT_FDCWD, "/app/state.sqlite", O_RDWR|O_CREAT, 0644) = 12 <0.000200>
+9400  15:49:08.001200 fcntl(12, F_GETFD) = 0x1 (flags FD_CLOEXEC) <0.000010>
+9400  15:49:08.001300 fcntl(12, F_SETLK, {l_type=F_WRLCK, l_whence=SEEK_SET, l_start=1073741824, l_len=1}) = -1 EAGAIN (Resource temporarily unavailable) <0.000050>
+9400  15:49:08.001500 fcntl(12, F_SETLK, {l_type=F_WRLCK, l_whence=SEEK_SET, l_start=1073741824, l_len=1}) = 0 <0.000060>
+9400  15:49:08.002000 fsync(12) = 0 <0.001500>
+9400  15:49:08.004000 fdatasync(12) = 0 <0.000800>
+9400  15:49:08.005000 close(12) = 0 <0.000020>
+9400  15:49:08.006000 flock(12, LOCK_EX|LOCK_NB) = 0 <0.000030>
+"#;
+        let records = parse_strace_reader(Cursor::new(trace)).expect("parse lock/sync strace");
+        // openat + 2 fcntl(F_SETLK) + fsync + fdatasync + flock = 6 (F_GETFD and close skipped)
+        assert_eq!(records.len(), 6);
+        assert_eq!(records[1].event, "File.Lock");
+        assert_eq!(records[1].path, "/app/state.sqlite");
+        assert_eq!(records[1].injected_errno, Some(libc::EAGAIN));
+        assert_eq!(records[3].event, "File.Sync");
+        assert_eq!(records[3].path, "/app/state.sqlite");
+        // After close(12), fd 12 falls back to <fd:12>
+        assert_eq!(records[5].event, "File.Lock");
+        assert_eq!(records[5].path, "<fd:12>");
+
+        let report = analyze_records(&records, &AnalyzeOptions::default());
+        assert_eq!(report.lock_sync.total_lock_ops, 3);
+        assert_eq!(report.lock_sync.total_contended_retries, 1);
+        assert_eq!(report.lock_sync.total_sync_ops, 2);
+        assert_eq!(report.lock_sync.top_paths[0].path, "/app/state.sqlite");
+        assert_eq!(report.lock_sync.top_paths[0].lock_ops, 2);
+        assert_eq!(report.lock_sync.top_paths[0].contended_retries, 1);
+        assert_eq!(report.lock_sync.top_paths[0].sync_ops, 2);
+
+        let sarif = to_sarif(&report, Some("trace.strace"));
+        let results = sarif["runs"][0]["results"].as_array().expect("results");
+        assert!(
+            results
+                .iter()
+                .any(|r| r["ruleId"].as_str() == Some("EPEM007"))
+        );
+    }
+
+    #[test]
+    fn observe_profile_duration_us_populates_effective_ms() {
+        let mut r1 = mk_rec(0.0, 10, "File.Stat", "config/files", "/app/cfg.toml", 0.0);
+        r1.duration_us = Some(250.0); // 0.25ms
+        let mut r2 = mk_rec(1.0, 10, "File.Open", "config/files", "/app/cfg.toml", 0.0);
+        r2.duration_us = Some(750.0); // 0.75ms
+        let report = analyze_records(&[r1, r2], &AnalyzeOptions::default());
+        assert_eq!(report.summary.double_scan_count, 1);
+        assert!((report.summary.total_emulated_injected_ms - 1.0).abs() < 1e-6);
+        assert!((report.summary.deduplicated_recoverable_ms - 0.25).abs() < 1e-6);
     }
 }

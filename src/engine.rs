@@ -29,6 +29,7 @@ pub struct Decision {
     pub state: String,
     pub cloud_state: Option<String>,
     pub matched_rules: Vec<String>,
+    pub record_idx: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -62,6 +63,8 @@ pub struct Engine {
     by_path: HashMap<String, BucketStats>,
     by_rule: BTreeMap<String, BucketStats>,
     trace_writer: Option<BufWriter<File>>,
+    defer_trace_write: bool,
+    written_records: Vec<bool>,
     records: Vec<TraceRecord>,
 }
 
@@ -114,7 +117,38 @@ impl Engine {
             by_path: HashMap::new(),
             by_rule: BTreeMap::new(),
             trace_writer,
+            defer_trace_write: false,
+            written_records: Vec::new(),
             records: Vec::new(),
+        }
+    }
+
+    /// Defers writing each `TraceRecord` to the JSONL trace file until `record_syscall_exit`
+    /// populates its real entry-to-exit `duration_us` (used by live `linux_trace`).
+    pub fn set_defer_trace_write(&mut self, defer: bool) {
+        self.defer_trace_write = defer;
+    }
+
+    /// Records the measured wall-clock syscall duration (in microseconds) on syscall exit
+    /// and flushes the completed `TraceRecord` to the trace writer if deferred.
+    pub fn record_syscall_exit(&mut self, record_idx: usize, duration_us: f64) {
+        if let Some(rec) = self.records.get_mut(record_idx) {
+            let clean_us = if duration_us.is_finite() && duration_us >= 0.0 {
+                let rounded = (duration_us * 100.0).round() / 100.0;
+                if rounded == 0.0 { 0.0 } else { rounded }
+            } else {
+                0.0
+            };
+            rec.duration_us = Some(clean_us);
+            if let Some(written) = self.written_records.get_mut(record_idx) {
+                if !*written {
+                    if let Some(ref mut w) = self.trace_writer {
+                        let _ = serde_json::to_writer(&mut *w, rec);
+                        let _ = w.write_all(b"\n");
+                    }
+                    *written = true;
+                }
+            }
         }
     }
 
@@ -664,15 +698,22 @@ impl Engine {
             state: self.state_name.clone(),
             cloud_state: cloud_state_out.clone(),
             injected_ms: total_delay_ms,
+            duration_us: None,
             queue_wait_ms: total_queue_wait_ms,
             injected_errno: inject_errno,
             matched_rules: matched_rules.clone(),
         };
-        if let Some(ref mut w) = self.trace_writer {
-            let _ = serde_json::to_writer(&mut *w, &rec);
-            let _ = w.write_all(b"\n");
+        let mut wrote_now = false;
+        if !self.defer_trace_write {
+            if let Some(ref mut w) = self.trace_writer {
+                let _ = serde_json::to_writer(&mut *w, &rec);
+                let _ = w.write_all(b"\n");
+            }
+            wrote_now = true;
         }
+        let record_idx = self.records.len();
         self.records.push(rec);
+        self.written_records.push(wrote_now);
 
         Decision {
             delay: Duration::from_secs_f64((total_delay_ms / 1000.0).max(0.0)),
@@ -683,11 +724,21 @@ impl Engine {
             state: self.state_name.clone(),
             cloud_state: cloud_state_out,
             matched_rules,
+            record_idx,
         }
     }
 
     pub fn build_report(&mut self, wall_ms: f64) -> serde_json::Value {
         if let Some(ref mut w) = self.trace_writer {
+            for (idx, rec) in self.records.iter().enumerate() {
+                if !self.written_records.get(idx).copied().unwrap_or(true) {
+                    let _ = serde_json::to_writer(&mut *w, rec);
+                    let _ = w.write_all(b"\n");
+                    if let Some(slot) = self.written_records.get_mut(idx) {
+                        *slot = true;
+                    }
+                }
+            }
             let _ = w.flush();
         }
         let mut subsys_vec: Vec<(&String, &BucketStats)> = self.by_subsystem.iter().collect();

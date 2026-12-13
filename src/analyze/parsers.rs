@@ -257,6 +257,7 @@ fn extract_strace_errno(after_eq: &str) -> Option<i32> {
         "EISDIR" => Some(libc::EISDIR),
         "EMFILE" => Some(libc::EMFILE),
         "EINVAL" => Some(libc::EINVAL),
+        "EAGAIN" | "EWOULDBLOCK" => Some(libc::EAGAIN),
         _ => Some(-1),
     }
 }
@@ -268,8 +269,43 @@ fn strace_syscall_to_event(syscall: &str) -> Option<&'static str> {
             Some("File.Stat")
         }
         "execve" | "execveat" => Some("Process.Create"),
+        "readlink" | "readlinkat" => Some("File.Readlink"),
+        "inotify_add_watch" => Some("Watch.Add"),
+        "fcntl" | "flock" => Some("File.Lock"),
+        "fsync" | "fdatasync" => Some("File.Sync"),
         _ => None,
     }
+}
+
+fn is_fcntl_lock_args(args_str: &str) -> bool {
+    args_str.contains("F_SETLK")
+        || args_str.contains("F_SETLKW")
+        || args_str.contains("F_GETLK")
+        || args_str.contains("F_OFD_")
+}
+
+fn extract_strace_return_fd(after_eq: &str) -> Option<i32> {
+    let tok = after_eq
+        .trim_start()
+        .split(|c: char| c.is_whitespace() || c == '<' || c == '(')
+        .next()?;
+    let fd = tok.parse::<i32>().ok()?;
+    if fd >= 0 { Some(fd) } else { None }
+}
+
+/// Extracts the leading integer file descriptor from strace args (handling `-y` `3</path>` annotations).
+fn extract_first_fd_arg(args_str: &str) -> Option<(i32, Option<String>)> {
+    let first = args_str.split(',').next()?.trim();
+    if let Some(lt) = first.find('<') {
+        let fd = first[..lt].trim().parse::<i32>().ok()?;
+        let annotated = first[lt + 1..]
+            .strip_suffix('>')
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty());
+        return Some((fd, annotated));
+    }
+    let fd = first.parse::<i32>().ok()?;
+    Some((fd, None))
 }
 
 /// Parses optional leading `[pid N]` or bare numeric `N` prefix from a strace line.
@@ -304,6 +340,8 @@ pub fn parse_strace_reader<R: BufRead>(mut reader: R) -> Result<Vec<TraceRecord>
     let mut records: Vec<TraceRecord> = Vec::new();
     // Maps tid -> (start_t_ms, syscall_name, prefix_before_unfinished)
     let mut pending_unfinished: HashMap<i32, (f64, String, String)> = HashMap::new();
+    // Lightweight fd -> path table updated on open/openat/openat2 and cleared on close
+    let mut fd_table: HashMap<i32, String> = HashMap::new();
     let mut base_ts_ms: Option<f64> = None;
     let mut buf = Vec::new();
 
@@ -369,9 +407,6 @@ pub fn parse_strace_reader<R: BufRead>(mut reader: R) -> Result<Vec<TraceRecord>
             continue;
         };
         let syscall = full_call[..open_paren].trim();
-        let Some(ev_name) = strace_syscall_to_event(syscall) else {
-            continue;
-        };
 
         let Some(ret_split) = full_call.rfind(") = ") else {
             continue;
@@ -379,12 +414,47 @@ pub fn parse_strace_reader<R: BufRead>(mut reader: R) -> Result<Vec<TraceRecord>
         let args_str = &full_call[open_paren + 1..ret_split];
         let after_eq = &full_call[ret_split + 4..];
 
-        let Some(path) = extract_first_c_quoted(args_str) else {
-            continue;
-        };
-        if path.is_empty() {
+        if syscall == "close" {
+            if let Some((fd, _)) = extract_first_fd_arg(args_str) {
+                fd_table.remove(&fd);
+            }
             continue;
         }
+
+        let Some(ev_name) = strace_syscall_to_event(syscall) else {
+            continue;
+        };
+
+        if syscall == "fcntl" && !is_fcntl_lock_args(args_str) {
+            continue;
+        }
+
+        let path = match ev_name {
+            "File.Lock" | "File.Sync" => {
+                let Some((fd, annotated)) = extract_first_fd_arg(args_str) else {
+                    continue;
+                };
+                fd_table
+                    .get(&fd)
+                    .cloned()
+                    .or(annotated)
+                    .unwrap_or_else(|| format!("<fd:{fd}>"))
+            }
+            _ => {
+                let Some(p) = extract_first_c_quoted(args_str) else {
+                    continue;
+                };
+                if p.is_empty() {
+                    continue;
+                }
+                if ev_name == "File.Open" {
+                    if let Some(fd) = extract_strace_return_fd(after_eq) {
+                        fd_table.insert(fd, p.clone());
+                    }
+                }
+                p
+            }
+        };
 
         let duration_ms = extract_strace_duration_ms(after_eq);
         let errno = extract_strace_errno(after_eq);
@@ -401,6 +471,7 @@ pub fn parse_strace_reader<R: BufRead>(mut reader: R) -> Result<Vec<TraceRecord>
             state: "strace".to_string(),
             cloud_state: None,
             injected_ms: norm_zero(duration_ms),
+            duration_us: Some(norm_zero(duration_ms * 1000.0)),
             queue_wait_ms: 0.0,
             injected_errno: errno,
             matched_rules: Vec::new(),
@@ -609,6 +680,7 @@ pub fn parse_procmon_reader<R: BufRead>(mut reader: R) -> Result<Vec<TraceRecord
             state: "procmon".to_string(),
             cloud_state: None,
             injected_ms: duration_ms,
+            duration_us: Some(norm_zero(duration_ms * 1000.0)),
             queue_wait_ms: 0.0,
             injected_errno: errno,
             matched_rules: Vec::new(),

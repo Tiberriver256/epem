@@ -27,6 +27,7 @@ fn sarif_location(raw_uri: &str) -> serde_json::Value {
 
 pub fn to_sarif(report: &AnalysisReport, trace_source: Option<&str>) -> serde_json::Value {
     let mut results: Vec<serde_json::Value> = Vec::new();
+    let fallback_uri = trace_source.unwrap_or("trace");
 
     for ds in &report.top_double_scans {
         results.push(serde_json::json!({
@@ -92,7 +93,6 @@ pub fn to_sarif(report: &AnalysisReport, trace_source: Option<&str>) -> serde_js
     }
 
     if let Some(ref diff) = report.baseline_diff {
-        let fallback_uri = trace_source.unwrap_or("trace");
         if diff.double_scan_delta > 0 {
             let uri = diff
                 .newly_regressed_double_scan_paths
@@ -164,6 +164,114 @@ pub fn to_sarif(report: &AnalysisReport, trace_source: Option<&str>) -> serde_js
         }
     }
 
+    // EPEM005: readlink / canonicalization storm
+    let rl = &report.readlink_storm;
+    if rl.redundant_calls >= 50 {
+        let uri = rl
+            .top_repeated_paths
+            .first()
+            .map(|(p, _)| p.as_str())
+            .unwrap_or(fallback_uri);
+        results.push(serde_json::json!({
+            "ruleId": "EPEM005",
+            "level": "warning",
+            "message": {
+                "text": format!(
+                    "Readlink/canonicalization storm: {} total calls across {} unique paths ({} redundant, {} EINVAL, {:.2}ms observed)",
+                    rl.total_calls, rl.unique_paths, rl.redundant_calls, rl.einval_count, rl.observed_ms
+                )
+            },
+            "locations": [sarif_location(uri)],
+            "properties": {
+                "total_calls": rl.total_calls,
+                "unique_paths": rl.unique_paths,
+                "einval_count": rl.einval_count,
+                "redundant_calls": rl.redundant_calls,
+                "observed_ms": rl.observed_ms,
+                "top_repeated_paths": rl.top_repeated_paths
+            }
+        }));
+    }
+
+    // EPEM006: inotify_add_watch storm
+    let ws = &report.watch_storm;
+    if ws.total_watches >= 50 {
+        let uri = ws
+            .top_watch_roots
+            .first()
+            .map(|(p, _)| p.as_str())
+            .unwrap_or(fallback_uri);
+        results.push(serde_json::json!({
+            "ruleId": "EPEM006",
+            "level": "warning",
+            "message": {
+                "text": format!(
+                    "Filesystem watch storm: {} inotify_add_watch calls across {} unique dirs ({:.2}ms observed)",
+                    ws.total_watches, ws.unique_dirs, ws.observed_ms
+                )
+            },
+            "locations": [sarif_location(uri)],
+            "properties": {
+                "total_watches": ws.total_watches,
+                "unique_dirs": ws.unique_dirs,
+                "observed_ms": ws.observed_ms,
+                "top_watch_roots": ws.top_watch_roots
+            }
+        }));
+    }
+
+    // EPEM007: SQLite/file lock contention & fsync attribution
+    let ls = &report.lock_sync;
+    let mut emitted_epem007 = false;
+    for entry in &ls.top_paths {
+        if entry.contended_retries > 0 || (entry.lock_ops >= 50 && entry.sync_ops > 0) {
+            emitted_epem007 = true;
+            results.push(serde_json::json!({
+                "ruleId": "EPEM007",
+                "level": "warning",
+                "message": {
+                    "text": format!(
+                        "Lock/sync hotspot on '{}': {} lock ops ({} contended retries), {} sync ops ({:.2}ms observed)",
+                        entry.path, entry.lock_ops, entry.contended_retries, entry.sync_ops, entry.observed_ms
+                    )
+                },
+                "locations": [sarif_location(&entry.path)],
+                "properties": {
+                    "lock_ops": entry.lock_ops,
+                    "contended_retries": entry.contended_retries,
+                    "sync_ops": entry.sync_ops,
+                    "observed_ms": entry.observed_ms
+                }
+            }));
+        }
+    }
+    if !emitted_epem007
+        && (ls.total_contended_retries > 0 || (ls.total_lock_ops >= 50 && ls.total_sync_ops > 0))
+    {
+        let uri = ls
+            .top_paths
+            .first()
+            .map(|e| e.path.as_str())
+            .unwrap_or(fallback_uri);
+        results.push(serde_json::json!({
+            "ruleId": "EPEM007",
+            "level": "warning",
+            "message": {
+                "text": format!(
+                    "Lock/sync hotspot: {} total lock ops ({} contended retries), {} sync ops ({:.2}ms observed)",
+                    ls.total_lock_ops, ls.total_contended_retries, ls.total_sync_ops, ls.observed_ms
+                )
+            },
+            "locations": [sarif_location(uri)],
+            "properties": {
+                "total_lock_ops": ls.total_lock_ops,
+                "total_contended_retries": ls.total_contended_retries,
+                "total_sync_ops": ls.total_sync_ops,
+                "observed_ms": ls.observed_ms
+            }
+        }));
+    }
+
     serde_json::json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -197,6 +305,24 @@ pub fn to_sarif(report: &AnalysisReport, trace_source: Option<&str>) -> serde_js
                             "name": "BaselineRegression",
                             "shortDescription": { "text": "Net-new deterministic syscall waste regression versus baseline" },
                             "defaultConfiguration": { "level": "error" }
+                        },
+                        {
+                            "id": "EPEM005",
+                            "name": "ReadlinkStorm",
+                            "shortDescription": { "text": "Excessive redundant readlink/canonicalization syscalls" },
+                            "defaultConfiguration": { "level": "warning" }
+                        },
+                        {
+                            "id": "EPEM006",
+                            "name": "WatchStorm",
+                            "shortDescription": { "text": "Excessive inotify_add_watch directory registrations" },
+                            "defaultConfiguration": { "level": "warning" }
+                        },
+                        {
+                            "id": "EPEM007",
+                            "name": "LockSyncHotspot",
+                            "shortDescription": { "text": "File/SQLite lock contention or high-frequency lock+fsync churn" },
+                            "defaultConfiguration": { "level": "warning" }
                         }
                     ]
                 }

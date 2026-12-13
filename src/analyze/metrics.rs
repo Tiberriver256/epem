@@ -1,7 +1,8 @@
 use crate::analyze::{
     ANALYSIS_SCHEMA_VERSION, ANALYSIS_TOOL_NAME, AnalysisReport, AnalysisSummary, AnalyzeOptions,
     BaselineDiff, CounterfactualBucket, DoubleScanFinding, DuplicateOpenFinding,
-    DuplicateSpawnFinding,
+    DuplicateSpawnFinding, LockSyncPathStats, LockSyncSummary, ReadlinkStormSummary,
+    WatchStormSummary,
 };
 use crate::trace::TraceRecord;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -66,6 +67,17 @@ fn extract_basename(path: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn watch_root_prefix(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return path.to_string();
+    }
+    match Path::new(trimmed).parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_string_lossy().into_owned(),
+        _ => trimmed.to_string(),
+    }
+}
+
 /// Linear-time O(N) trace analyzer for epem JSONL, Linux strace, and Windows Procmon records.
 ///
 /// Incorporates anti-false-positive and non-overlapping attribution rules:
@@ -80,11 +92,33 @@ fn extract_basename(path: &str) -> String {
 ///   `SUCCESS` (`injected_errno.is_none()`) spawns on the same parent `tid`.
 /// - Filters OS loader/procfs noise from duplicate-open rankings unless
 ///   `include_system_paths` is enabled.
+/// - Tracks `EPEM005` (`File.Readlink`), `EPEM006` (`Watch.Add`), and `EPEM007`
+///   (`File.Lock` / `File.Sync`) strictly separately from `EPEM001`–`EPEM004`.
 pub fn analyze_records(records: &[TraceRecord], opts: &AnalyzeOptions) -> AnalysisReport {
     let mut last_stat_by_tid_path: HashMap<(i32, String), (usize, &TraceRecord)> = HashMap::new();
     let mut opens_by_path: HashMap<String, Vec<(usize, &TraceRecord)>> = HashMap::new();
     let mut spawns_by_exe: HashMap<String, Vec<(usize, &TraceRecord)>> = HashMap::new();
     let mut by_subsys: BTreeMap<String, (usize, f64, f64)> = BTreeMap::new();
+
+    // EPEM005: readlink / canonicalization storm tracking
+    let mut readlink_total_calls = 0usize;
+    let mut readlink_einval_count = 0usize;
+    let mut readlink_observed_ms = 0.0_f64;
+    let mut readlink_counts_by_path: HashMap<String, usize> = HashMap::new();
+
+    // EPEM006: inotify_add_watch storm tracking
+    let mut watch_total = 0usize;
+    let mut watch_unique_dirs: HashSet<String> = HashSet::new();
+    let mut watch_observed_ms = 0.0_f64;
+    let mut watch_roots: HashMap<String, usize> = HashMap::new();
+
+    // EPEM007: FD->path lock & fsync attribution
+    let mut lock_sync_total_locks = 0usize;
+    let mut lock_sync_total_contended = 0usize;
+    let mut lock_sync_total_syncs = 0usize;
+    let mut lock_sync_observed_ms = 0.0_f64;
+    // path -> (lock_ops, contended_retries, sync_ops, observed_ms)
+    let mut lock_sync_by_path: HashMap<String, (usize, usize, usize, f64)> = HashMap::new();
 
     let mut double_scans: Vec<DoubleScanFinding> = Vec::new();
     let mut all_double_scan_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -94,14 +128,15 @@ pub fn analyze_records(records: &[TraceRecord], opts: &AnalyzeOptions) -> Analys
     let mut total_queue_ms = 0.0_f64;
 
     for (idx, rec) in records.iter().enumerate() {
-        total_injected_ms += rec.injected_ms;
+        let cost_ms = rec.effective_ms();
+        total_injected_ms += cost_ms;
         total_queue_ms += rec.queue_wait_ms;
 
         let sub = by_subsys
             .entry(rec.subsystem.clone())
             .or_insert((0, 0.0, 0.0));
         sub.0 += 1;
-        sub.1 += rec.injected_ms;
+        sub.1 += cost_ms;
         sub.2 += rec.queue_wait_ms;
 
         match rec.event.as_str() {
@@ -116,7 +151,7 @@ pub fn analyze_records(records: &[TraceRecord], opts: &AnalyzeOptions) -> Analys
                     if gap >= 0.0 && gap <= opts.double_scan_window_ms {
                         waste_event_indices.insert(stat_idx);
                         *all_double_scan_counts.entry(rec.path.clone()).or_insert(0) += 1;
-                        let stat_cost = round2(stat_rec.injected_ms);
+                        let stat_cost = round2(stat_rec.effective_ms());
                         double_scans.push(DoubleScanFinding {
                             path: rec.path.clone(),
                             subsystem: rec.subsystem.clone(),
@@ -143,6 +178,54 @@ pub fn analyze_records(records: &[TraceRecord], opts: &AnalyzeOptions) -> Analys
                     spawns_by_exe.entry(exe).or_default().push((idx, rec));
                 }
             }
+            "File.Readlink" if !rec.path.is_empty() => {
+                readlink_total_calls += 1;
+                if rec.injected_errno == Some(libc::EINVAL) {
+                    readlink_einval_count += 1;
+                }
+                readlink_observed_ms += cost_ms;
+                *readlink_counts_by_path.entry(rec.path.clone()).or_insert(0) += 1;
+            }
+            "Watch.Add" if !rec.path.is_empty() => {
+                watch_total += 1;
+                watch_unique_dirs.insert(rec.path.clone());
+                watch_observed_ms += cost_ms;
+                *watch_roots.entry(watch_root_prefix(&rec.path)).or_insert(0) += 1;
+            }
+            "File.Lock" => {
+                let key = if rec.path.is_empty() {
+                    "<fd:unknown>".to_string()
+                } else {
+                    rec.path.clone()
+                };
+                lock_sync_total_locks += 1;
+                lock_sync_observed_ms += cost_ms;
+                let contended = matches!(
+                    rec.injected_errno,
+                    Some(libc::EAGAIN | libc::EBUSY | libc::EACCES)
+                );
+                if contended {
+                    lock_sync_total_contended += 1;
+                }
+                let entry = lock_sync_by_path.entry(key).or_insert((0, 0, 0, 0.0));
+                entry.0 += 1;
+                if contended {
+                    entry.1 += 1;
+                }
+                entry.3 += cost_ms;
+            }
+            "File.Sync" => {
+                let key = if rec.path.is_empty() {
+                    "<fd:unknown>".to_string()
+                } else {
+                    rec.path.clone()
+                };
+                lock_sync_total_syncs += 1;
+                lock_sync_observed_ms += cost_ms;
+                let entry = lock_sync_by_path.entry(key).or_insert((0, 0, 0, 0.0));
+                entry.2 += 1;
+                entry.3 += cost_ms;
+            }
             _ => {}
         }
     }
@@ -156,7 +239,7 @@ pub fn analyze_records(records: &[TraceRecord], opts: &AnalyzeOptions) -> Analys
         let mut wasted_ms = 0.0_f64;
         for (ev_idx, ev) in evs.iter().skip(1) {
             waste_event_indices.insert(*ev_idx);
-            wasted_ms += ev.injected_ms;
+            wasted_ms += ev.effective_ms();
         }
         let redundant_count = evs.len() - 1;
         all_duplicate_open_counts.insert(path.clone(), redundant_count);
@@ -207,7 +290,7 @@ pub fn analyze_records(records: &[TraceRecord], opts: &AnalyzeOptions) -> Analys
         for grp in logical_spawns.iter().skip(1) {
             for (ev_idx, ev) in grp {
                 waste_event_indices.insert(*ev_idx);
-                wasted_ms += ev.injected_ms;
+                wasted_ms += ev.effective_ms();
             }
         }
         let redundant_count = spawn_count - 1;
@@ -223,7 +306,7 @@ pub fn analyze_records(records: &[TraceRecord], opts: &AnalyzeOptions) -> Analys
 
     let deduplicated_recoverable_ms: f64 = waste_event_indices
         .iter()
-        .map(|&i| records[i].injected_ms)
+        .map(|&i| records[i].effective_ms())
         .sum();
 
     double_scans.sort_by(|a, b| {
@@ -243,6 +326,61 @@ pub fn analyze_records(records: &[TraceRecord], opts: &AnalyzeOptions) -> Analys
             .then_with(|| b.redundant_count.cmp(&a.redundant_count))
             .then_with(|| a.executable.cmp(&b.executable))
     });
+
+    // Finalize EPEM005: ReadlinkStormSummary
+    let readlink_unique_paths = readlink_counts_by_path.len();
+    let mut top_repeated_paths: Vec<(String, usize)> =
+        readlink_counts_by_path.into_iter().collect();
+    top_repeated_paths.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_repeated_paths.truncate(5);
+    let readlink_storm = ReadlinkStormSummary {
+        total_calls: readlink_total_calls,
+        unique_paths: readlink_unique_paths,
+        einval_count: readlink_einval_count,
+        redundant_calls: readlink_total_calls.saturating_sub(readlink_unique_paths),
+        observed_ms: round2(readlink_observed_ms),
+        top_repeated_paths,
+    };
+
+    // Finalize EPEM006: WatchStormSummary
+    let mut top_watch_roots: Vec<(String, usize)> = watch_roots.into_iter().collect();
+    top_watch_roots.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_watch_roots.truncate(5);
+    let watch_storm = WatchStormSummary {
+        total_watches: watch_total,
+        unique_dirs: watch_unique_dirs.len(),
+        observed_ms: round2(watch_observed_ms),
+        top_watch_roots,
+    };
+
+    // Finalize EPEM007: LockSyncSummary
+    let mut top_lock_paths: Vec<LockSyncPathStats> = lock_sync_by_path
+        .into_iter()
+        .map(
+            |(path, (lock_ops, contended_retries, sync_ops, obs_ms))| LockSyncPathStats {
+                path,
+                lock_ops,
+                contended_retries,
+                sync_ops,
+                observed_ms: round2(obs_ms),
+            },
+        )
+        .collect();
+    top_lock_paths.sort_by(|a, b| {
+        b.contended_retries
+            .cmp(&a.contended_retries)
+            .then_with(|| (b.lock_ops + b.sync_ops).cmp(&(a.lock_ops + a.sync_ops)))
+            .then_with(|| b.observed_ms.total_cmp(&a.observed_ms))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    top_lock_paths.truncate(10);
+    let lock_sync = LockSyncSummary {
+        total_lock_ops: lock_sync_total_locks,
+        total_contended_retries: lock_sync_total_contended,
+        total_sync_ops: lock_sync_total_syncs,
+        observed_ms: round2(lock_sync_observed_ms),
+        top_paths: top_lock_paths,
+    };
 
     let mut counterfactual_subsystems: Vec<CounterfactualBucket> = by_subsys
         .into_iter()
@@ -294,6 +432,9 @@ pub fn analyze_records(records: &[TraceRecord], opts: &AnalyzeOptions) -> Analys
         top_duplicate_opens: duplicate_opens,
         top_duplicate_spawns: duplicate_spawns,
         counterfactual_subsystems,
+        readlink_storm,
+        watch_storm,
+        lock_sync,
         all_double_scan_counts,
         all_duplicate_open_counts,
         all_duplicate_spawn_counts,

@@ -305,6 +305,8 @@ mod linux_trace {
     struct ThreadState {
         in_syscall: bool,
         pending_errno: Option<i32>,
+        pending_record_idx: Option<usize>,
+        syscall_enter_at: Option<Instant>,
         comm: String,
     }
 
@@ -459,6 +461,7 @@ mod linux_trace {
 
         let start_wall = Instant::now();
         let mut engine = Engine::new(compiled, filters, trace_path.as_deref());
+        engine.set_defer_trace_write(true);
         let mut threads: HashMap<pid_t, ThreadState> = HashMap::new();
         let mut pending: BinaryHeap<Reverse<PendingResume>> = BinaryHeap::new();
 
@@ -479,6 +482,8 @@ mod linux_trace {
             ThreadState {
                 in_syscall: false,
                 pending_errno: None,
+                pending_record_idx: None,
+                syscall_enter_at: None,
                 comm: read_proc_comm(child),
             },
         );
@@ -490,6 +495,9 @@ mod linux_trace {
             while let Some(Reverse(top)) = pending.peek() {
                 if top.wake_at <= now {
                     let item = pending.pop().unwrap().0;
+                    if let Some(st) = threads.get_mut(&item.tid) {
+                        st.syscall_enter_at = Some(Instant::now());
+                    }
                     unsafe {
                         ptrace(PTRACE_SYSCALL, item.tid, 0, 0);
                     }
@@ -551,6 +559,8 @@ mod linux_trace {
                 let st = threads.entry(pid).or_insert_with(|| ThreadState {
                     in_syscall: false,
                     pending_errno: None,
+                    pending_record_idx: None,
+                    syscall_enter_at: None,
                     comm: read_proc_comm(pid),
                 });
                 let mut regs: user_regs_struct = unsafe { std::mem::zeroed() };
@@ -631,6 +641,7 @@ mod linux_trace {
                             secondary_path.as_deref(),
                             is_write,
                         );
+                        st.pending_record_idx = Some(dec.record_idx);
                         if let Some(err) = dec.inject_errno {
                             regs.orig_rax = u64::MAX;
                             unsafe {
@@ -645,9 +656,18 @@ mod linux_trace {
                             }));
                             continue;
                         }
+                        st.syscall_enter_at = Some(Instant::now());
                     }
                 } else {
                     st.in_syscall = false;
+                    if let Some(rec_idx) = st.pending_record_idx.take() {
+                        let dur_us = st
+                            .syscall_enter_at
+                            .take()
+                            .map(|t| t.elapsed().as_secs_f64() * 1_000_000.0)
+                            .unwrap_or(0.0);
+                        engine.record_syscall_exit(rec_idx, dur_us);
+                    }
                     if let Some(err) = st.pending_errno.take() {
                         regs.rax = (-(err as i64)) as u64;
                         unsafe {
@@ -678,10 +698,20 @@ mod linux_trace {
                     threads.entry(npid).or_insert(ThreadState {
                         in_syscall: false,
                         pending_errno: None,
+                        pending_record_idx: None,
+                        syscall_enter_at: None,
                         comm: parent_comm,
                     });
                 } else if event == libc::PTRACE_EVENT_EXEC {
                     if let Some(st) = threads.get_mut(&pid) {
+                        if let Some(rec_idx) = st.pending_record_idx.take() {
+                            let dur_us = st
+                                .syscall_enter_at
+                                .take()
+                                .map(|t| t.elapsed().as_secs_f64() * 1_000_000.0)
+                                .unwrap_or(0.0);
+                            engine.record_syscall_exit(rec_idx, dur_us);
+                        }
                         st.in_syscall = false;
                         st.pending_errno = None;
                         st.comm = read_proc_comm(pid);
@@ -699,6 +729,8 @@ mod linux_trace {
                     ThreadState {
                         in_syscall: false,
                         pending_errno: None,
+                        pending_record_idx: None,
+                        syscall_enter_at: None,
                         comm: read_proc_comm(pid),
                     },
                 );
