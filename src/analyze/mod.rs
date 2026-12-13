@@ -749,4 +749,27 @@ mod tests {
             assert_eq!(phys["region"]["startLine"].as_u64(), Some(1));
         }
     }
+
+    #[test]
+    fn parses_bom_prefixed_quoted_procmon_csv_timestamps() {
+        let csv = concat!(
+            "\u{feff}\"Time of Day\",\"Process Name\",\"PID\",\"Operation\",\"Path\",\"Result\",\"Detail\",\"Duration\"\r\n",
+            "\"12:00:01.0000000 AM\",\"app.exe\",\"4200\",\"QueryBasicInformationFile\",\"C:\\Users\\dev\\config.toml\",\"SUCCESS\",\"ok\",\"0.0002000\"\r\n",
+            "\"12:00:02.0000000 AM\",\"app.exe\",\"4200\",\"CreateFile\",\"C:\\Users\\dev\\config.toml\",\"SUCCESS\",\"ok\",\"0.0005000\"\r\n"
+        );
+        let records =
+            parse_procmon_reader(Cursor::new(csv)).expect("BOM-prefixed Procmon CSV should parse");
+        assert_eq!(records.len(), 2);
+        assert!((records[0].t_ms - 0.0).abs() < 1e-6);
+        assert!(
+            (records[1].t_ms - 1000.0).abs() < 1e-6,
+            "expected ~1000.0ms separation, got {}",
+            records[1].t_ms
+        );
+        let report = analyze_records(&records, &AnalyzeOptions::default());
+        assert_eq!(
+            report.summary.double_scan_count, 0,
+            "1.0s separation exceeds 50ms double-scan window"
+        );
+    }
 }

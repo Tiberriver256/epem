@@ -430,7 +430,12 @@ fn read_csv_record<R: BufRead>(
             return Ok(Some(fields));
         };
 
-        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let line = if !started {
+            raw_line.trim_start_matches('\u{feff}')
+        } else {
+            raw_line.as_str()
+        }
+        .trim_end_matches(['\r', '\n']);
         if !started && line.trim().is_empty() {
             continue;
         }
